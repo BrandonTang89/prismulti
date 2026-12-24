@@ -8,7 +8,7 @@ use crate::ast::utils::init_value;
 use crate::ast::{Expr, Module, VarType};
 use crate::dd_manager::dd;
 use crate::dd_manager::protected_slot::{ProtectedBddSlot, ProtectedMapSlot, ProtectedVarSetSlot};
-use crate::dd_manager::{BDDVAR, BddNode, DDManager};
+use crate::dd_manager::{BDDVAR, BddMap, BddNode, DDManager, VarSet};
 use crate::protected_bdd;
 
 /// Shared DD manager, interleaved current/next state encoding, and cached state-space BDDs.
@@ -28,12 +28,12 @@ pub struct SymbolicStateSpace {
     /// Next-state variable indices aligned with `curr_var_indices`.
     pub next_var_indices: Vec<BDDVAR>,
     /// Map to swap current-state variables with next-state variables in a DD.
-    pub curr_to_next_map: ProtectedMapSlot,
+    curr_to_next_map: ProtectedMapSlot,
 
     /// Variable set over all next-state variables.
-    pub next_var_set: ProtectedVarSetSlot,
+    next_var_set: ProtectedVarSetSlot,
     /// Variable set over all current-state variables.
-    pub curr_var_set: ProtectedVarSetSlot,
+    curr_var_set: ProtectedVarSetSlot,
 
     /// Initial state over current-state variables as a 0-1 BDD.
     init: OnceCell<ProtectedBddSlot>,
@@ -48,7 +48,7 @@ pub struct SymbolicStateSpace {
     ///
     /// IMPORTANT: Must remain the LAST field so all `Protected*Slot` roots
     /// call `Sylvan_mtbdd_unprotect` before `DDManager` releases the mutex.
-    pub mgr: DDManager,
+    pub(crate) mgr: DDManager,
 }
 
 impl SymbolicStateSpace {
@@ -71,6 +71,30 @@ impl SymbolicStateSpace {
             reachable: OnceCell::new(),
             mgr,
         }
+    }
+
+    /// Returns the protected variable-swap map between current and next state variables.
+    #[inline]
+    pub fn curr_to_next_map(&self) -> BddMap {
+        self.curr_to_next_map.get()
+    }
+
+    /// Returns the protected Sylvan variable set over all next-state variables.
+    #[inline]
+    pub fn next_var_set(&self) -> VarSet {
+        self.next_var_set.get()
+    }
+
+    /// Returns the protected Sylvan variable set over all current-state variables.
+    #[inline]
+    pub fn curr_var_set(&self) -> VarSet {
+        self.curr_var_set.get()
+    }
+
+    /// Returns a shared reference to the owned DD manager.
+    #[inline]
+    pub fn mgr(&self) -> &DDManager {
+        &self.mgr
     }
 
     /// Allocates interleaved `(curr, next)` DD variables for every module local variable

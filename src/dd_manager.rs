@@ -303,4 +303,153 @@ mod tests {
         assert_eq!(max_res.get(), f.get());
         assert_eq!(min_res.get(), f.get());
     }
+
+    #[test]
+    fn add_restrict_preserves_values_on_care_set_including_zero_leaf() {
+        let mut mgr = DDManager::new();
+        let x0 = mgr.new_var();
+        let x1 = mgr.new_var();
+        let x2 = mgr.new_var();
+
+        // Build f(x0, x1, x2) with 0.0, 0.25, and 0.75 leaves, independent of x0 on some paths
+        // so add_restrict exercises vc < vf, vc == vf sibling-substitution, vf < vc, and 0.0 leaves.
+        protected_bdd!(b0, dd::bdd_var(&mgr, x0));
+        protected_bdd!(b1, dd::bdd_var(&mgr, x1));
+        protected_bdd!(b2, dd::bdd_var(&mgr, x2));
+        protected_bdd!(not_b0, dd::bdd_not(b0.get()));
+        protected_bdd!(not_b1, dd::bdd_not(b1.get()));
+        protected_bdd!(not_b2, dd::bdd_not(b2.get()));
+
+        protected_add!(zero, dd::add_const(0.0));
+        protected_add!(qtr, dd::add_const(0.25));
+        protected_add!(three_qtr, dd::add_const(0.75));
+        protected_add!(sub1, dd::add_ite(b2.get(), three_qtr.get(), zero.get()));
+        protected_add!(f, dd::add_ite(b1.get(), sub1.get(), qtr.get()));
+
+        // Pure 0.0 ADD restricted by a non-trivial care set must remain 0.0 everywhere.
+        protected_add!(zero_restricted, dd::add_restrict(zero.get(), b0.get()));
+        assert_eq!(dd::add_value(zero_restricted.get().0), Some(0.0));
+
+        // Trivial care sets: true -> identity, false -> 0.0.
+        protected_add!(r_true, dd::add_restrict(f.get(), dd::bdd_one()));
+        assert_eq!(r_true.get(), f.get());
+        protected_add!(r_false, dd::add_restrict(f.get(), dd::bdd_zero()));
+        assert_eq!(dd::add_value(r_false.get().0), Some(0.0));
+
+        // Care sets covering both regular and complemented BDD roots across all variable orderings.
+        protected_bdd!(c_and, dd::bdd_and(b0.get(), b1.get()));
+        protected_bdd!(c_comp, dd::bdd_not(c_and.get()));
+        protected_bdd!(c_x0_or_x2, dd::bdd_or(b0.get(), not_b2.get()));
+        protected_bdd!(c_not_x1, not_b1.get());
+        let care_sets = [
+            b0.get(),
+            not_b0.get(),
+            b1.get(),
+            c_not_x1.get(),
+            b2.get(),
+            not_b2.get(),
+            c_and.get(),
+            c_comp.get(),
+            c_x0_or_x2.get(),
+        ];
+
+        for care in care_sets {
+            protected_add!(care_add, dd::bdd_to_add(care));
+            protected_add!(restricted, dd::add_restrict(f.get(), care));
+
+            // No node in the restricted ADD may have a BDD complement bit.
+            dd::foreach_node(restricted.get().0, |n| {
+                assert!(
+                    !BddNode(n).is_complemented(),
+                    "restricted ADD must not contain complemented nodes"
+                );
+            });
+
+            // Every assignment inside `care` must agree exactly with `f`.
+            for bits in 0..8_i32 {
+                let inputs = [bits & 1, (bits >> 1) & 1, (bits >> 2) & 1];
+                if dd::add_eval_value(&mgr, care_add.get(), &inputs) > 0.5 {
+                    let expected = dd::add_eval_value(&mgr, f.get(), &inputs);
+                    let actual = dd::add_eval_value(&mgr, restricted.get(), &inputs);
+                    assert!(
+                        (actual - expected).abs() < 1e-12,
+                        "mismatch on inputs {:?}: expected {}, got {}",
+                        inputs,
+                        expected,
+                        actual
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn add_mask_zeros_outside_mask() {
+        let mut mgr = DDManager::new();
+        let x0 = mgr.new_var();
+        let x1 = mgr.new_var();
+
+        protected_bdd!(b0, dd::bdd_var(&mgr, x0));
+        protected_bdd!(b1, dd::bdd_var(&mgr, x1));
+        protected_add!(v0, dd::add_const(0.3));
+        protected_add!(v1, dd::add_const(0.8));
+        protected_add!(f, dd::add_ite(b0.get(), v1.get(), v0.get()));
+        protected_add!(masked, dd::add_mask(f.get(), b1.get()));
+
+        assert!((dd::add_eval_value(&mgr, masked.get(), &[0, 0]) - 0.0).abs() < 1e-12);
+        assert!((dd::add_eval_value(&mgr, masked.get(), &[1, 0]) - 0.0).abs() < 1e-12);
+        assert!((dd::add_eval_value(&mgr, masked.get(), &[0, 1]) - 0.3).abs() < 1e-12);
+        assert!((dd::add_eval_value(&mgr, masked.get(), &[1, 1]) - 0.8).abs() < 1e-12);
+    }
+
+    #[test]
+    fn build_swap_map_swaps_multi_var_pairs_bidirectionally() {
+        let mut mgr = DDManager::new();
+        let x0 = mgr.new_var();
+        let y0 = mgr.new_var();
+        let x1 = mgr.new_var();
+        let y1 = mgr.new_var();
+
+        crate::protected_map!(swap_map, dd::build_swap_map(&mgr, &[x1, x0], &[y1, y0]));
+
+        protected_bdd!(bx0, dd::bdd_var(&mgr, x0));
+        protected_bdd!(bx1, dd::bdd_var(&mgr, x1));
+        protected_bdd!(by0, dd::bdd_var(&mgr, y0));
+        protected_bdd!(by1, dd::bdd_var(&mgr, y1));
+
+        protected_bdd!(lhs, dd::bdd_and(bx0.get(), bx1.get()));
+        protected_bdd!(expected, dd::bdd_and(by0.get(), by1.get()));
+        protected_bdd!(swapped, dd::bdd_swap_variables(lhs.get(), swap_map.get()));
+        assert_eq!(swapped.get(), expected.get());
+
+        protected_bdd!(
+            swapped_back,
+            dd::bdd_swap_variables(swapped.get(), swap_map.get())
+        );
+        assert_eq!(swapped_back.get(), lhs.get());
+    }
+
+    #[test]
+    fn var_set_from_indices_handles_unsorted_and_duplicate_vars() {
+        let mut mgr = DDManager::new();
+        let x0 = mgr.new_var();
+        let x1 = mgr.new_var();
+        let x2 = mgr.new_var();
+
+        crate::protected_var_set!(ordered, dd::var_set_from_indices(&[x0, x1, x2]));
+        crate::protected_var_set!(
+            unsorted_dups,
+            dd::var_set_from_indices(&[x2, x0, x2, x1, x0])
+        );
+        assert_eq!(ordered.get(), unsorted_dups.get());
+
+        protected_bdd!(b0, dd::bdd_var(&mgr, x0));
+        protected_bdd!(b2, dd::bdd_var(&mgr, x2));
+        protected_bdd!(conj, dd::bdd_and(b0.get(), b2.get()));
+        protected_bdd!(
+            exists_all,
+            dd::bdd_exists_abstract(conj.get(), unsorted_dups.get())
+        );
+        assert_eq!(exists_all.get(), dd::bdd_one());
+    }
 }

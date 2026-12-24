@@ -92,23 +92,19 @@ fn check_next_probability_add(mdp: &mut SymbolicMDP, phi: &Expr, dir: OptDir) ->
     protected_add!(phi_add, dd::bdd_to_add(phi_bdd.get()));
     protected_add!(
         phi_next,
-        dd::add_compose_with_map(phi_add.get(), mdp.state.curr_to_next_map.get())
+        dd::add_compose_with_map(phi_add.get(), mdp.state.curr_to_next_map())
     );
 
     protected_add!(
         vals,
-        dd::add_matrix_multiply(
-            mdp.transitions.get(),
-            phi_next.get(),
-            mdp.state.next_var_set.get(),
-        )
+        dd::add_matrix_multiply(mdp.transitions(), phi_next.get(), mdp.state.next_var_set(),)
     );
 
     resolve_nd_choice(
         vals.get(),
         mdp.get_valid_choices(),
         mdp.get_reachable_bdd(),
-        mdp.nd_var_set.get(),
+        mdp.nd_var_set(),
         mdp.nd_variable_count(),
         dir,
     )
@@ -134,13 +130,13 @@ fn build_restricted_question_matrix(
     protected_add!(s_question_add, dd::bdd_to_add(s_question));
     protected_add!(
         t_question,
-        dd::add_times(s_question_add.get(), mdp.transitions.get())
+        dd::add_times(s_question_add.get(), mdp.transitions())
     );
 
     protected_bdd!(active_states, dd::bdd_or(s_yes, s_question));
     protected_bdd!(
         active_next,
-        dd::bdd_swap_variables(active_states.get(), mdp.state.curr_to_next_map.get())
+        dd::bdd_swap_variables(active_states.get(), mdp.state.curr_to_next_map())
     );
     t_question.replace(dd::add_restrict(t_question.get(), active_next.get()));
     t_question.replace(dd::add_restrict(t_question.get(), m_question));
@@ -193,19 +189,19 @@ fn check_bounded_until_probability_add(
     protected_add!(vals);
     protected_add!(stepped);
 
-    let nd_var_set = mdp.nd_var_set.get();
+    let nd_var_set = mdp.nd_var_set();
     let nd_var_count = mdp.nd_variable_count();
 
     for i in 1..=k {
         trace!("MDP bounded-until iteration {}/{}", i, k);
         renamed.replace(dd::add_compose_with_map(
             res_add.get(),
-            mdp.state.curr_to_next_map.get(),
+            mdp.state.curr_to_next_map(),
         ));
         vals.replace(dd::add_matrix_multiply(
             t_question.get(),
             renamed.get(),
-            mdp.state.next_var_set.get(),
+            mdp.state.next_var_set(),
         ));
         stepped.replace(resolve_nd_choice(
             vals.get(),
@@ -233,7 +229,7 @@ fn prob0_a(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode) -> BddNode {
     // Project out A once: Exists a. Exists s'. (T_01 & R(s')) == Exists s'. ((Exists a. T_01) & R(s')).
     protected_bdd!(
         r_01,
-        dd::bdd_exists_abstract(mdp.get_transitions_01(), mdp.nd_var_set.get())
+        dd::bdd_exists_abstract(mdp.get_transitions_01(), mdp.nd_var_set())
     );
 
     // Restrict R_01: `sol` is always a subset of `phi1 | phi2` (no next fix-up needed),
@@ -241,7 +237,7 @@ fn prob0_a(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode) -> BddNode {
     protected_bdd!(phi1_or_phi2, dd::bdd_or(phi1, phi2));
     protected_bdd!(
         s_next_care,
-        dd::bdd_swap_variables(phi1_or_phi2.get(), mdp.state.curr_to_next_map.get())
+        dd::bdd_swap_variables(phi1_or_phi2.get(), mdp.state.curr_to_next_map())
     );
     r_01.replace(dd::bdd_restrict(r_01.get(), s_next_care.get()));
     r_01.replace(dd::bdd_restrict(r_01.get(), s_curr_care.get()));
@@ -257,12 +253,12 @@ fn prob0_a(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode) -> BddNode {
         iterations += 1;
         sol_next.replace(dd::bdd_compose_with_map(
             sol.get(),
-            mdp.state.curr_to_next_map.get(),
+            mdp.state.curr_to_next_map(),
         ));
         pre.replace(dd::bdd_and_then_existsabs(
             r_01.get(),
             sol_next.get(),
-            mdp.state.next_var_set.get(),
+            mdp.state.next_var_set(),
         ));
         step.replace(dd::bdd_and(s_curr_care.get(), pre.get()));
         sol_prime.replace(dd::bdd_or(sol.get(), step.get()));
@@ -297,7 +293,7 @@ fn prob0_e(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode) -> BddNode {
     protected_bdd!(phi1_or_phi2, dd::bdd_or(phi1, phi2));
     protected_bdd!(
         s_next_care,
-        dd::bdd_swap_variables(phi1_or_phi2.get(), mdp.state.curr_to_next_map.get())
+        dd::bdd_swap_variables(phi1_or_phi2.get(), mdp.state.curr_to_next_map())
     );
     protected_bdd!(
         m_care,
@@ -327,13 +323,13 @@ fn prob0_e(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode) -> BddNode {
         iterations += 1;
         sol_next.replace(dd::bdd_compose_with_map(
             sol.get(),
-            mdp.state.curr_to_next_map.get(),
+            mdp.state.curr_to_next_map(),
         ));
         // Choices (s, a) with at least one successor in `sol`.
         good_choices.replace(dd::bdd_and_then_existsabs(
             t01_restricted.get(),
             sol_next.get(),
-            mdp.state.next_var_set.get(),
+            mdp.state.next_var_set(),
         ));
         not_good_choices.replace(dd::bdd_not(good_choices.get()));
         // States with at least one valid choice that cannot reach `sol`:
@@ -341,7 +337,7 @@ fn prob0_e(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode) -> BddNode {
         has_bad.replace(dd::bdd_and_then_existsabs(
             m_restricted.get(),
             not_good_choices.get(),
-            mdp.nd_var_set.get(),
+            mdp.nd_var_set(),
         ));
         all_good.replace(dd::bdd_not(has_bad.get()));
 
@@ -381,14 +377,14 @@ fn prob1_a(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode, s_no: BddNode) -> Bd
 
     protected_bdd!(
         r_01,
-        dd::bdd_exists_abstract(mdp.get_transitions_01(), mdp.nd_var_set.get())
+        dd::bdd_exists_abstract(mdp.get_transitions_01(), mdp.nd_var_set())
     );
 
     // `sol` is always a subset of `s_no | s_curr_care`, and `step` masks by `s_curr_care`.
     protected_bdd!(sol_domain, dd::bdd_or(s_no, s_curr_care.get()));
     protected_bdd!(
         s_next_care,
-        dd::bdd_swap_variables(sol_domain.get(), mdp.state.curr_to_next_map.get())
+        dd::bdd_swap_variables(sol_domain.get(), mdp.state.curr_to_next_map())
     );
     r_01.replace(dd::bdd_restrict(r_01.get(), s_next_care.get()));
     r_01.replace(dd::bdd_restrict(r_01.get(), s_curr_care.get()));
@@ -404,12 +400,12 @@ fn prob1_a(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode, s_no: BddNode) -> Bd
         iterations += 1;
         sol_next.replace(dd::bdd_compose_with_map(
             sol.get(),
-            mdp.state.curr_to_next_map.get(),
+            mdp.state.curr_to_next_map(),
         ));
         pre.replace(dd::bdd_and_then_existsabs(
             r_01.get(),
             sol_next.get(),
-            mdp.state.next_var_set.get(),
+            mdp.state.next_var_set(),
         ));
         step.replace(dd::bdd_and(s_curr_care.get(), pre.get()));
         sol_prime.replace(dd::bdd_or(sol.get(), step.get()));
@@ -448,7 +444,7 @@ fn prob1_e(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode, s_no: BddNode) -> Bd
     //   and choices in `m_outer_care = outer_curr_care & valid_choices`.
     protected_bdd!(
         reachable_next,
-        dd::bdd_swap_variables(reachable, mdp.state.curr_to_next_map.get())
+        dd::bdd_swap_variables(reachable, mdp.state.curr_to_next_map())
     );
     protected_bdd!(
         m_outer_care,
@@ -498,12 +494,12 @@ fn prob1_e(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode, s_no: BddNode) -> Bd
         not_u_reachable.replace(dd::bdd_and(reachable, not_u.get()));
         not_u_next.replace(dd::bdd_compose_with_map(
             not_u_reachable.get(),
-            mdp.state.curr_to_next_map.get(),
+            mdp.state.curr_to_next_map(),
         ));
         unsafe_choices.replace(dd::bdd_and_then_existsabs(
             t01_outer.get(),
             not_u_next.get(),
-            mdp.state.next_var_set.get(),
+            mdp.state.next_var_set(),
         ));
         not_unsafe.replace(dd::bdd_not(unsafe_choices.get()));
         safe_choices.replace(dd::bdd_and(m_outer.get(), not_unsafe.get()));
@@ -513,12 +509,12 @@ fn prob1_e(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode, s_no: BddNode) -> Bd
         safe_trans_01.replace(dd::bdd_and(t01_outer.get(), safe_choices.get()));
         safe_r_01.replace(dd::bdd_exists_abstract(
             safe_trans_01.get(),
-            mdp.nd_var_set.get(),
+            mdp.nd_var_set(),
         ));
         v_domain.replace(dd::bdd_or(phi2, active_curr.get()));
         v_next_care.replace(dd::bdd_swap_variables(
             v_domain.get(),
-            mdp.state.curr_to_next_map.get(),
+            mdp.state.curr_to_next_map(),
         ));
         safe_r_01.replace(dd::bdd_restrict(safe_r_01.get(), v_next_care.get()));
         safe_r_01.replace(dd::bdd_restrict(safe_r_01.get(), active_curr.get()));
@@ -529,12 +525,12 @@ fn prob1_e(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode, s_no: BddNode) -> Bd
             inner_iters_total += 1;
             v_next.replace(dd::bdd_compose_with_map(
                 v.get(),
-                mdp.state.curr_to_next_map.get(),
+                mdp.state.curr_to_next_map(),
             ));
             pre.replace(dd::bdd_and_then_existsabs(
                 safe_r_01.get(),
                 v_next.get(),
-                mdp.state.next_var_set.get(),
+                mdp.state.next_var_set(),
             ));
             step.replace(dd::bdd_and(active_curr.get(), pre.get()));
             v_prime.replace(dd::bdd_or(v.get(), step.get()));
@@ -588,7 +584,7 @@ fn solve_value_iteration(
     protected_add!(step);
     protected_add!(sol_prime);
 
-    let nd_var_set = mdp.nd_var_set.get();
+    let nd_var_set = mdp.nd_var_set();
     let nd_var_count = mdp.nd_variable_count();
     let mut iterations = 0usize;
 
@@ -596,12 +592,12 @@ fn solve_value_iteration(
         iterations += 1;
         sol_next.replace(dd::add_compose_with_map(
             sol.get(),
-            mdp.state.curr_to_next_map.get(),
+            mdp.state.curr_to_next_map(),
         ));
         vals.replace(dd::add_matrix_multiply(
             t_question.get(),
             sol_next.get(),
-            mdp.state.next_var_set.get(),
+            mdp.state.next_var_set(),
         ));
         step.replace(resolve_nd_choice(
             vals.get(),

@@ -7,7 +7,7 @@ use crate::analyze::MDPModelInfo;
 use crate::ast::MDPAst;
 use crate::dd_manager::dd;
 use crate::dd_manager::protected_slot::{ProtectedAddSlot, ProtectedBddSlot, ProtectedVarSetSlot};
-use crate::dd_manager::{BDDVAR, BddNode};
+use crate::dd_manager::{AddNode, BDDVAR, BddNode, VarSet};
 use crate::symbolic_state_space::SymbolicStateSpace;
 use crate::{protected_add, protected_bdd};
 
@@ -27,10 +27,10 @@ pub struct SymbolicMDP {
     /// All nondeterministic choice DD variable indices (`nd_sel ++ nd_local`).
     pub nd_var_indices: Vec<BDDVAR>,
     /// Sylvan variable set over all nondeterministic choice variables.
-    pub nd_var_set: ProtectedVarSetSlot,
+    nd_var_set: ProtectedVarSetSlot,
 
     /// 3D transition ADD `T(s, a, s')` in `[0, 1]`.
-    pub transitions: ProtectedAddSlot,
+    transitions: ProtectedAddSlot,
 
     // == Values derived after reachability & deadlock completion ==
     /// 0-1 BDD support `T_01(s, a, s') = (T(s, a, s') > 0)`.
@@ -43,7 +43,7 @@ pub struct SymbolicMDP {
     ///
     /// IMPORTANT: Must remain the LAST field so all `Protected*Slot` roots on
     /// `SymbolicMDP` unprotect before `state.mgr` releases `sylvan_api_mutex`.
-    pub state: SymbolicStateSpace,
+    pub(crate) state: SymbolicStateSpace,
 }
 
 impl Deref for SymbolicMDP {
@@ -78,6 +78,36 @@ impl SymbolicMDP {
             valid_choices: OnceCell::new(),
             state,
         }
+    }
+
+    /// Returns the 3D transition ADD `T(s, a, s')`.
+    #[inline]
+    pub fn transitions(&self) -> AddNode {
+        self.transitions.get()
+    }
+
+    /// Replaces the protected 3D transition ADD `T(s, a, s')`.
+    #[inline]
+    pub(crate) fn set_transitions(&mut self, transitions: AddNode) {
+        self.transitions.set(transitions);
+    }
+
+    /// Returns the Sylvan variable set over all nondeterministic choice variables.
+    #[inline]
+    pub fn nd_var_set(&self) -> VarSet {
+        self.nd_var_set.get()
+    }
+
+    /// Replaces the protected nondeterministic choice variable set.
+    #[inline]
+    pub(crate) fn set_nd_var_set(&mut self, nd_var_set: VarSet) {
+        self.nd_var_set.set(nd_var_set);
+    }
+
+    /// Returns a shared reference to the underlying symbolic state space.
+    #[inline]
+    pub fn state(&self) -> &SymbolicStateSpace {
+        &self.state
     }
 
     /// Number of nondeterministic choice variables (`A_sel + A_local`).
@@ -171,7 +201,7 @@ impl SymbolicMDP {
         // Enabled (state, choice) pairs: M(s, a) = Exists s'. T_01(s, a, s').
         protected_bdd!(
             filtered_valid_choices,
-            dd::bdd_exists_abstract(filtered_01.get(), self.state.next_var_set.get())
+            dd::bdd_exists_abstract(filtered_01.get(), self.state.next_var_set())
         );
 
         // States with at least one enabled choice: out(s) = Exists a. M(s, a).

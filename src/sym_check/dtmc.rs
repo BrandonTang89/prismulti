@@ -23,13 +23,13 @@ fn check_next_probability_add(dtmc: &mut SymbolicDTMC, phi: &Expr) -> AddNode {
 
     protected_add!(
         phi_next,
-        dd::add_compose_with_map(phi_add.get(), dtmc.state.curr_to_next_map.get())
+        dd::add_compose_with_map(phi_add.get(), dtmc.state.curr_to_next_map())
     );
 
     dd::add_matrix_multiply(
-        dtmc.transitions.get(),
+        dtmc.transitions(),
         phi_next.get(),
-        dtmc.state.next_var_set.get(),
+        dtmc.state.next_var_set(),
     )
 }
 
@@ -69,7 +69,7 @@ fn check_bounded_until_probability_add(
 
     protected_add!(
         t_question,
-        dd::add_times(s_question_add.get(), dtmc.transitions.get())
+        dd::add_times(s_question_add.get(), dtmc.transitions())
     );
 
     protected_add!(res_add, s_yes_add.get());
@@ -82,7 +82,7 @@ fn check_bounded_until_probability_add(
     protected_bdd!(active_states, dd::bdd_or(phi2_bdd.get(), s_question.get()));
     protected_bdd!(
         active_next,
-        dd::bdd_swap_variables(active_states.get(), dtmc.state.curr_to_next_map.get())
+        dd::bdd_swap_variables(active_states.get(), dtmc.state.curr_to_next_map())
     );
     t_question.replace(dd::add_restrict(t_question.get(), active_next.get()));
     t_question.replace(dd::add_restrict(t_question.get(), s_question.get()));
@@ -91,13 +91,13 @@ fn check_bounded_until_probability_add(
         trace!("Bounded-until iteration {}/{}", i, k);
         renamed.replace(dd::add_compose_with_map(
             res_add.get(),
-            dtmc.state.curr_to_next_map.get(),
+            dtmc.state.curr_to_next_map(),
         ));
 
         stepped.replace(dd::add_matrix_multiply(
             t_question.get(),
             renamed.get(),
-            dtmc.state.next_var_set.get(),
+            dtmc.state.next_var_set(),
         ));
         stepped.replace(dd::add_mask(stepped.get(), s_question.get()));
 
@@ -115,12 +115,7 @@ fn solve_jacobi(dtmc: &mut SymbolicDTMC, a: AddNode, b: AddNode, init: AddNode) 
     protected_add!(ones, dd::add_const(1.0));
     protected_add!(
         d,
-        dd::add_matrix_multiply(a_diag.get(), ones.get(), dtmc.state.next_var_set.get())
-    );
-
-    protected_add!(
-        d,
-        dd::add_max_abstract(d.get(), dtmc.state.next_var_set.get())
+        dd::add_matrix_multiply(a_diag.get(), ones.get(), dtmc.state.next_var_set())
     );
 
     protected_add!(neg_one, dd::add_const(-1.0));
@@ -146,7 +141,7 @@ fn solve_jacobi(dtmc: &mut SymbolicDTMC, a: AddNode, b: AddNode, init: AddNode) 
     // Restrict to minimise a_prime size.
     protected_bdd!(
         reachable_next,
-        dd::bdd_swap_variables(reachable, dtmc.state.curr_to_next_map.get())
+        dd::bdd_swap_variables(reachable, dtmc.state.curr_to_next_map())
     );
     a_prime.replace(dd::add_restrict(a_prime.get(), reachable_next.get()));
     a_prime.replace(dd::add_restrict(a_prime.get(), reachable));
@@ -156,13 +151,13 @@ fn solve_jacobi(dtmc: &mut SymbolicDTMC, a: AddNode, b: AddNode, init: AddNode) 
         iterations += 1;
         sol_next.replace(dd::add_compose_with_map(
             sol.get(),
-            dtmc.state.curr_to_next_map.get(),
+            dtmc.state.curr_to_next_map(),
         ));
 
         matmul.replace(dd::add_matrix_multiply(
             a_prime.get(),
             sol_next.get(),
-            dtmc.state.next_var_set.get(),
+            dtmc.state.next_var_set(),
         ));
 
         matmul.replace(dd::add_mask(matmul.get(), reachable));
@@ -189,7 +184,7 @@ fn prob0(dtmc: &SymbolicDTMC, phi1: BddNode, phi2: BddNode) -> BddNode {
     protected_bdd!(phi1_or_phi2, dd::bdd_or(phi1, phi2));
     protected_bdd!(
         s_next_care,
-        dd::bdd_swap_variables(phi1_or_phi2.get(), dtmc.state.curr_to_next_map.get())
+        dd::bdd_swap_variables(phi1_or_phi2.get(), dtmc.state.curr_to_next_map())
     );
     protected_bdd!(
         t01_restricted,
@@ -209,13 +204,13 @@ fn prob0(dtmc: &SymbolicDTMC, phi1: BddNode, phi2: BddNode) -> BddNode {
 
         sol_next.replace(dd::bdd_compose_with_map(
             sol.get(),
-            dtmc.state.curr_to_next_map.get(),
+            dtmc.state.curr_to_next_map(),
         ));
 
         post.replace(dd::bdd_and_then_existsabs(
             t01_restricted.get(),
             sol_next.get(),
-            dtmc.state.next_var_set.get(),
+            dtmc.state.next_var_set(),
         ));
 
         step.replace(dd::bdd_and(s_curr_care.get(), post.get()));
@@ -256,7 +251,7 @@ fn prob1(dtmc: &SymbolicDTMC, phi1: BddNode, phi2: BddNode, s_no: BddNode) -> Bd
     protected_bdd!(sol_domain, dd::bdd_or(s_no, s_curr_care.get()));
     protected_bdd!(
         s_next_care,
-        dd::bdd_swap_variables(sol_domain.get(), dtmc.state.curr_to_next_map.get())
+        dd::bdd_swap_variables(sol_domain.get(), dtmc.state.curr_to_next_map())
     );
     protected_bdd!(
         t01_restricted,
@@ -276,13 +271,13 @@ fn prob1(dtmc: &SymbolicDTMC, phi1: BddNode, phi2: BddNode, s_no: BddNode) -> Bd
 
         sol_next.replace(dd::bdd_compose_with_map(
             sol.get(),
-            dtmc.state.curr_to_next_map.get(),
+            dtmc.state.curr_to_next_map(),
         ));
 
         post.replace(dd::bdd_and_then_existsabs(
             t01_restricted.get(),
             sol_next.get(),
-            dtmc.state.next_var_set.get(),
+            dtmc.state.next_var_set(),
         ));
 
         step.replace(dd::bdd_and(s_curr_care.get(), post.get()));
@@ -340,7 +335,7 @@ fn check_unbounded_until_probability_add(
 
     protected_add!(
         t_question,
-        dd::add_times(dtmc.transitions.get(), s_question_add.get())
+        dd::add_times(dtmc.transitions(), s_question_add.get())
     );
 
     let identity_bdd = dtmc.get_curr_next_identity_bdd();

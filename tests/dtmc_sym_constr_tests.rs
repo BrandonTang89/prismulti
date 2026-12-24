@@ -27,7 +27,7 @@ fn construct_symbolic_dtmc(
 fn assert_valid_dtmc_distributions(dtmc: &SymbolicDTMC) {
     protected_add!(
         row_sums,
-        dd::add_sum_abstract(dtmc.transitions.get(), dtmc.state.next_var_set.get())
+        dd::add_sum_abstract(dtmc.transitions(), dtmc.next_var_set())
     );
     protected_add!(expected_sums, dd::bdd_to_add(dtmc.get_reachable_bdd()));
     assert!(
@@ -50,7 +50,7 @@ fn test_construction(
     let symbolic_dtmc = construct_symbolic_dtmc(&model_str, const_overrides)
         .expect("Failed to construct symbolic DTMC");
     let stats = dd::add_stats(
-        symbolic_dtmc.transitions.get(),
+        symbolic_dtmc.transitions(),
         symbolic_dtmc.total_variable_count() as u32,
     );
 
@@ -183,7 +183,7 @@ fn assert_file_dtmc_construction(
         "{model_path}: reachable states mismatch"
     );
 
-    let stats = dd::add_stats(dtmc.transitions.get(), dtmc.total_variable_count());
+    let stats = dd::add_stats(dtmc.transitions(), dtmc.total_variable_count());
     if let Some(expected) = expected_minterms {
         assert_eq!(
             stats.minterms, expected,
@@ -251,7 +251,7 @@ endmodule
     assert_eq!(dtmc.reachable_state_count(), 6);
     assert_valid_dtmc_distributions(&dtmc);
 
-    let terminals = dd::terminal_values(dtmc.transitions.get());
+    let terminals = dd::terminal_values(dtmc.transitions());
     assert!(
         terminals.iter().any(|&v| (v - (1.0 / 3.0)).abs() < 1e-12),
         "expected uniform 1/3 probability in terminals {:?}",
@@ -284,7 +284,7 @@ endmodule
     // Reachable: {0, 1, 2} (s=3 filtered out).
     // Transitions: s=0 (2) + s=1 (1) + s=2 (1 added dead-end self-loop) = 4 minterms.
     assert_eq!(dtmc.reachable_state_count(), 3);
-    let stats = dd::add_stats(dtmc.transitions.get(), dtmc.total_variable_count());
+    let stats = dd::add_stats(dtmc.transitions(), dtmc.total_variable_count());
     assert_eq!(stats.minterms, 4);
 
     // transitions_01 must also include the 4 transitions (including s=2's self-loop).

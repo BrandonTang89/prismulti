@@ -26,11 +26,11 @@ fn compute_reachable_bfs(
         image_next.replace(dd::bdd_and_then_existsabs(
             old.get(),
             trans_rel_01,
-            state.curr_var_set.get(),
+            state.curr_var_set(),
         ));
         image_curr.replace(dd::bdd_compose_with_map(
             image_next.get(),
-            state.curr_to_next_map.get(),
+            state.curr_to_next_map(),
         ));
         let new_reachable = dd::bdd_or(old.get(), image_curr.get());
 
@@ -46,10 +46,11 @@ fn compute_reachable_bfs(
 /// Computes reachable states from the initial state and filters DTMC transitions.
 pub fn compute_reachable_and_filter(dtmc: &mut SymbolicDTMC) {
     let init = dtmc.get_init_bdd();
-    protected_bdd!(trans_rel, dd::add_to_bdd(dtmc.transitions.get()));
+    protected_bdd!(trans_rel, dd::add_to_bdd(dtmc.transitions()));
 
     let (reachable, iterations) = compute_reachable_bfs(&dtmc.state, init, trans_rel.get());
-    dtmc.set_reachable_and_filter(reachable);
+    protected_bdd!(reachable_root, reachable);
+    dtmc.set_reachable_and_filter(reachable_root.get());
 
     let reachable_states = dtmc.reachable_state_count();
     info!(
@@ -61,14 +62,15 @@ pub fn compute_reachable_and_filter(dtmc: &mut SymbolicDTMC) {
 /// Computes reachable states from the initial state and filters MDP transitions.
 pub fn compute_reachable_and_filter_mdp(mdp: &mut SymbolicMDP) {
     let init = mdp.get_init_bdd();
-    protected_bdd!(trans_01, dd::add_to_bdd(mdp.transitions.get()));
+    protected_bdd!(trans_01, dd::add_to_bdd(mdp.transitions()));
     protected_bdd!(
         trans_rel,
-        dd::bdd_exists_abstract(trans_01.get(), mdp.nd_var_set.get())
+        dd::bdd_exists_abstract(trans_01.get(), mdp.nd_var_set())
     );
 
     let (reachable, iterations) = compute_reachable_bfs(&mdp.state, init, trans_rel.get());
-    mdp.set_reachable_and_filter(reachable);
+    protected_bdd!(reachable_root, reachable);
+    mdp.set_reachable_and_filter(reachable_root.get());
 
     let reachable_states = mdp.reachable_state_count();
     let valid_choices = mdp.valid_choice_count();

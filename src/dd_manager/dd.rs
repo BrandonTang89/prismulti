@@ -13,12 +13,13 @@ use sylvan_sys::{
     mtbdd::{
         MTBDD_APPLY_OP, Sylvan_high, Sylvan_ithvar, Sylvan_low, Sylvan_map_add, Sylvan_map_empty,
         Sylvan_mtbdd_abstract_max, Sylvan_mtbdd_abstract_min, Sylvan_mtbdd_abstract_plus,
-        Sylvan_mtbdd_and_abstract_plus, Sylvan_mtbdd_comp, Sylvan_mtbdd_compose,
-        Sylvan_mtbdd_double, Sylvan_mtbdd_equal_norm_d, Sylvan_mtbdd_getdouble,
-        Sylvan_mtbdd_hascomp, Sylvan_mtbdd_isleaf, Sylvan_mtbdd_ite, Sylvan_mtbdd_ithvar,
-        Sylvan_mtbdd_minus, Sylvan_mtbdd_nodecount, Sylvan_mtbdd_plus, Sylvan_mtbdd_satcount,
-        Sylvan_mtbdd_set_from_array, Sylvan_mtbdd_strict_threshold_double, Sylvan_mtbdd_times,
-        Sylvan_set_empty, Sylvan_var,
+        Sylvan_mtbdd_and_abstract_plus, Sylvan_mtbdd_apply, Sylvan_mtbdd_applyp, Sylvan_mtbdd_comp,
+        Sylvan_mtbdd_compose, Sylvan_mtbdd_double, Sylvan_mtbdd_equal_norm_d,
+        Sylvan_mtbdd_getdouble, Sylvan_mtbdd_hascomp, Sylvan_mtbdd_isleaf, Sylvan_mtbdd_ite,
+        Sylvan_mtbdd_ithvar, Sylvan_mtbdd_minus, Sylvan_mtbdd_nodecount, Sylvan_mtbdd_plus,
+        Sylvan_mtbdd_refs_pop, Sylvan_mtbdd_refs_push, Sylvan_mtbdd_satcount,
+        Sylvan_mtbdd_strict_threshold_double, Sylvan_mtbdd_times, Sylvan_set_add, Sylvan_set_empty,
+        Sylvan_var,
     },
 };
 
@@ -74,6 +75,82 @@ extern "C" fn mtbdd_divide_op(
     }
 }
 
+/// Executes `f` on a Lace worker thread so any internal Sylvan `mtbdd_refs_push`
+/// triggered during GC runs on a Lace worker and is scanned by `mtbdd_refs_mark`.
+///
+/// `f` must not panic and must not return `SYLVAN_INVALID`.
+fn run_on_lace_worker<F>(f: F) -> MTBDD
+where
+    F: FnOnce() -> MTBDD,
+{
+    extern "C" fn trampoline<F: FnOnce() -> MTBDD>(
+        _w: *mut WorkerP,
+        _t: *mut Task,
+        _a: *mut MTBDD,
+        _b: *mut MTBDD,
+        param: usize,
+    ) -> MTBDD {
+        let slot = unsafe { &mut *(param as *mut Option<F>) };
+        let f = slot.take().expect("Lace trampoline executes once");
+        f()
+    }
+
+    let mut slot = Some(f);
+    let param = (&mut slot as *mut Option<F>) as usize;
+    unsafe { Sylvan_mtbdd_applyp(SYLVAN_FALSE, SYLVAN_FALSE, param, trampoline::<F>, 0) }
+}
+
+extern "C" fn mtbdd_restrict_op(
+    _w: *mut WorkerP,
+    _t: *mut Task,
+    a: *mut MTBDD,
+    b: *mut MTBDD,
+) -> MTBDD {
+    unsafe {
+        let f = *a;
+        let c = *b;
+
+        if c == SYLVAN_TRUE {
+            return f;
+        }
+        if c == SYLVAN_FALSE {
+            return Sylvan_mtbdd_double(0.0);
+        }
+        if Sylvan_mtbdd_isleaf(f) != 0 {
+            return f;
+        }
+
+        let vf = Sylvan_var(f);
+        let vc = Sylvan_var(regular_node(c));
+
+        if vc < vf {
+            let c_low = Sylvan_low(c);
+            let c_high = Sylvan_high(c);
+            let new_c = Sylvan_or(c_low, c_high);
+            if new_c == SYLVAN_TRUE {
+                return f;
+            }
+            Sylvan_mtbdd_refs_push(new_c);
+            let res = Sylvan_mtbdd_apply(f, new_c, mtbdd_restrict_op);
+            Sylvan_mtbdd_refs_pop(1);
+            return res;
+        }
+
+        if vc == vf {
+            let c_low = Sylvan_low(c);
+            let c_high = Sylvan_high(c);
+            if c_low == SYLVAN_FALSE {
+                return Sylvan_mtbdd_apply(Sylvan_high(f), c_high, mtbdd_restrict_op);
+            }
+            if c_high == SYLVAN_FALSE {
+                return Sylvan_mtbdd_apply(Sylvan_low(f), c_low, mtbdd_restrict_op);
+            }
+        }
+
+        SYLVAN_INVALID
+    }
+}
+
 #[inline]
 fn var_label(var_index: BDDVAR, labels: &HashMap<BDDVAR, String>) -> String {
     labels
@@ -93,12 +170,23 @@ fn intern_id(ids: &mut HashMap<MTBDD, usize>, next_id: &mut usize, n: MTBDD) -> 
 
 /// Creates a Sylvan variable set from the given DD variable indices.
 pub fn var_set_from_indices(vars: &[BDDVAR]) -> VarSet {
-    let mut arr = vars.to_vec();
-    let set = must_node(
-        unsafe { Sylvan_mtbdd_set_from_array(arr.as_mut_ptr(), arr.len()) },
-        "Sylvan_mtbdd_set_from_array",
-    );
-    VarSet(set)
+    let mut sorted = vars.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.is_empty() {
+        return var_set_empty();
+    }
+
+    let set = run_on_lace_worker(|| unsafe {
+        let mut acc = Sylvan_set_empty();
+        for &var in sorted.iter().rev() {
+            Sylvan_mtbdd_refs_push(acc);
+            acc = Sylvan_set_add(acc, var);
+            Sylvan_mtbdd_refs_pop(1);
+        }
+        acc
+    });
+    VarSet(must_node(set, "var_set_from_indices"))
 }
 
 /// Returns the empty variable set.
@@ -115,37 +203,28 @@ pub fn bdd_map_empty() -> BddMap {
 ///
 /// Each `(x[i], y[i])` pair is inserted both as `x -> y` and `y -> x`.
 pub fn build_swap_map(mgr: &DDManager, x: &[BDDVAR], y: &[BDDVAR]) -> BddMap {
-    crate::protected_map!(
-        map,
-        BddMap(must_node(unsafe { Sylvan_map_empty() }, "Sylvan_map_empty",))
-    );
-
+    let mut pairs: Vec<(BDDVAR, BDDVAR)> = Vec::with_capacity(x.len().min(y.len()) * 2);
     for (&xi, &yi) in x.iter().zip(y.iter()) {
         assert!(xi < mgr.next_var_index);
         assert!(yi < mgr.next_var_index);
-
-        protected_bdd!(
-            y_var,
-            BddNode(must_node(unsafe { Sylvan_ithvar(yi) }, "Sylvan_ithvar(y)",))
-        );
-        let new_map_xy = must_node(
-            unsafe { Sylvan_map_add(map.get().0, xi, y_var.get().0) },
-            "Sylvan_map_add(x->y)",
-        );
-        map.set(BddMap(new_map_xy));
-
-        protected_bdd!(
-            x_var,
-            BddNode(must_node(unsafe { Sylvan_ithvar(xi) }, "Sylvan_ithvar(x)",))
-        );
-        let new_map_yx = must_node(
-            unsafe { Sylvan_map_add(map.get().0, yi, x_var.get().0) },
-            "Sylvan_map_add(y->x)",
-        );
-        map.set(BddMap(new_map_yx));
+        pairs.push((xi, yi));
+        pairs.push((yi, xi));
     }
+    // Insert in descending key order so Sylvan_map_add hits its O(1) prepend branch.
+    pairs.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
 
-    map.get()
+    let map = run_on_lace_worker(|| unsafe {
+        let mut acc = Sylvan_map_empty();
+        for &(key, target_var) in &pairs {
+            Sylvan_mtbdd_refs_push(acc);
+            let target_bdd = Sylvan_ithvar(target_var);
+            Sylvan_mtbdd_refs_push(target_bdd);
+            acc = Sylvan_map_add(acc, key, target_bdd);
+            Sylvan_mtbdd_refs_pop(2);
+        }
+        acc
+    });
+    BddMap(must_node(map, "build_swap_map"))
 }
 
 /// Reads the variable index for a non-terminal DD node.
@@ -288,19 +367,15 @@ pub fn add_const(value: f64) -> AddNode {
 /// Returns the BDD variable node for `var_index`.
 pub fn bdd_var(mgr: &DDManager, var_index: BDDVAR) -> BddNode {
     assert!(var_index < mgr.next_var_index);
-    BddNode(must_node(
-        unsafe { Sylvan_ithvar(var_index) },
-        "Sylvan_ithvar",
-    ))
+    let node = run_on_lace_worker(|| unsafe { Sylvan_ithvar(var_index) });
+    BddNode(must_node(node, "Sylvan_ithvar"))
 }
 
 /// Returns the ADD variable node for `var_index`.
 pub fn add_var(mgr: &DDManager, var_index: BDDVAR) -> AddNode {
     assert!(var_index < mgr.next_var_index);
-    AddNode(must_node(
-        unsafe { Sylvan_mtbdd_ithvar(var_index) },
-        "Sylvan_mtbdd_ithvar",
-    ))
+    let node = run_on_lace_worker(|| unsafe { Sylvan_mtbdd_ithvar(var_index) });
+    AddNode(must_node(node, "Sylvan_mtbdd_ithvar"))
 }
 
 /// Computes Boolean negation.
@@ -525,16 +600,18 @@ pub fn bdd_restrict(f: BddNode, c: BddNode) -> BddNode {
     ))
 }
 
-/// Minimises the size of f, ensuring to preseve values within the care set c
+/// Minimises the size of f, ensuring to preserve values within the care set c.
 pub fn add_restrict(f: AddNode, c: BddNode) -> AddNode {
+    let op: MTBDD_APPLY_OP = mtbdd_restrict_op;
     AddNode(must_node(
-        unsafe { Sylvan_restrict(f.0, c.0) },
-        "Sylvan_restrict",
+        unsafe { Sylvan_mtbdd_apply(f.0, c.0, op) },
+        "Sylvan_mtbdd_apply(restrict)",
     ))
 }
 
 pub fn add_mask(f: AddNode, mask: BddNode) -> AddNode {
-    add_ite(mask, f, add_const(0.0))
+    protected_add!(zero, add_const(0.0));
+    add_ite(mask, f, zero.get())
 }
 
 /// Sup-norm equality check with tolerance.

@@ -1,58 +1,71 @@
+use std::ptr::NonNull;
+
 use sylvan_sys::MTBDD;
 use sylvan_sys::mtbdd::{Sylvan_mtbdd_protect, Sylvan_mtbdd_unprotect};
 
 use crate::dd_manager::dd;
 
+/// Heap-allocated Sylvan root slot with a stable address across moves.
+///
+/// Uses `NonNull<MTBDD>` (rather than `Box<MTBDD>`) so moving the wrapper does
+/// not assert `noalias` exclusive ownership over memory also referenced by
+/// Sylvan's external protection table, and keeps the slot `!Send + !Sync`.
 #[derive(Debug)]
 pub struct ProtectedSlot {
-    slot: Box<MTBDD>,
+    slot: NonNull<MTBDD>,
 }
 
 impl ProtectedSlot {
     /// Allocates a protected heap slot for one Sylvan node.
     pub fn new(initial: MTBDD) -> Self {
-        let mut slot = Box::new(initial);
+        let raw = Box::into_raw(Box::new(initial));
         unsafe {
-            Sylvan_mtbdd_protect(&mut *slot as *mut MTBDD);
+            Sylvan_mtbdd_protect(raw);
+            Self {
+                slot: NonNull::new_unchecked(raw),
+            }
         }
-        Self { slot }
     }
 
     #[inline]
     /// Returns the current node value.
     pub fn get(&self) -> MTBDD {
-        *self.slot
+        unsafe { *self.slot.as_ptr() }
     }
 
     #[inline]
     /// Updates the node value in place.
     pub fn set(&mut self, value: MTBDD) {
-        *self.slot = value;
+        unsafe {
+            *self.slot.as_ptr() = value;
+        }
     }
 
     #[inline]
     /// Replaces the current value and returns the previous node.
     pub fn replace(&mut self, value: MTBDD) -> MTBDD {
-        std::mem::replace(&mut *self.slot, value)
+        unsafe { std::ptr::replace(self.slot.as_ptr(), value) }
     }
 
     #[inline]
     /// Returns a raw const pointer to the protected slot.
     pub fn as_ptr(&self) -> *const MTBDD {
-        &*self.slot as *const MTBDD
+        self.slot.as_ptr() as *const MTBDD
     }
 
     #[inline]
     /// Returns a raw mutable pointer to the protected slot.
     pub fn as_mut_ptr(&mut self) -> *mut MTBDD {
-        &mut *self.slot as *mut MTBDD
+        self.slot.as_ptr()
     }
 }
 
 impl Drop for ProtectedSlot {
     fn drop(&mut self) {
         unsafe {
-            Sylvan_mtbdd_unprotect(&mut *self.slot as *mut MTBDD);
+            let ptr = self.slot.as_ptr();
+            Sylvan_mtbdd_unprotect(ptr);
+            drop(Box::from_raw(ptr));
         }
     }
 }

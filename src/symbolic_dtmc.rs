@@ -5,9 +5,9 @@ use tracing::info;
 
 use crate::analyze::DTMCModelInfo;
 use crate::ast::DTMCAst;
-use crate::dd_manager::BddNode;
 use crate::dd_manager::dd;
 use crate::dd_manager::protected_slot::{ProtectedAddSlot, ProtectedBddSlot};
+use crate::dd_manager::{AddNode, BddNode};
 use crate::symbolic_state_space::SymbolicStateSpace;
 use crate::{protected_add, protected_bdd};
 
@@ -20,7 +20,7 @@ pub struct SymbolicDTMC {
     pub info: DTMCModelInfo,
 
     /// ADD transition relation P(s,s').
-    pub transitions: ProtectedAddSlot,
+    transitions: ProtectedAddSlot,
 
     // == Values derived after construction ==
     /// 0-1 BDD support of filtered transitions.
@@ -30,7 +30,7 @@ pub struct SymbolicDTMC {
     ///
     /// IMPORTANT: Must remain the LAST field so `transitions` and `transitions_01`
     /// unprotect before `state.mgr` releases `sylvan_api_mutex`.
-    pub state: SymbolicStateSpace,
+    pub(crate) state: SymbolicStateSpace,
 }
 
 impl Deref for SymbolicDTMC {
@@ -60,6 +60,24 @@ impl SymbolicDTMC {
             transitions_01: OnceCell::new(),
             state,
         }
+    }
+
+    /// Returns the transition ADD `P(s, s')`.
+    #[inline]
+    pub fn transitions(&self) -> AddNode {
+        self.transitions.get()
+    }
+
+    /// Replaces the protected transition ADD `P(s, s')`.
+    #[inline]
+    pub(crate) fn set_transitions(&mut self, transitions: AddNode) {
+        self.transitions.set(transitions);
+    }
+
+    /// Returns a shared reference to the underlying symbolic state space.
+    #[inline]
+    pub fn state(&self) -> &SymbolicStateSpace {
+        &self.state
     }
 
     /// Total number of variables used.
@@ -124,7 +142,7 @@ impl SymbolicDTMC {
         // Add self-loops to dead-end states
         protected_bdd!(
             out_curr,
-            dd::bdd_exists_abstract(filtered_01.get(), self.state.next_var_set.get())
+            dd::bdd_exists_abstract(filtered_01.get(), self.state.next_var_set())
         );
 
         protected_bdd!(not_out_curr, dd::bdd_not(out_curr.get()));

@@ -354,8 +354,8 @@ fn translate_dtmc(dtmc: &mut SymbolicDTMC) {
         transitions.set(dd::add_plus(transitions.get(), mod_trans.get()));
     }
 
-    transitions.set(dd::unif(transitions.get(), dtmc.state.next_var_set.get()));
-    dtmc.transitions.replace(transitions.get());
+    transitions.set(dd::unif(transitions.get(), dtmc.state.next_var_set()));
+    dtmc.set_transitions(transitions.get());
 }
 
 /// Top-level symbolic DTMC construction pipeline.
@@ -435,7 +435,7 @@ fn allocate_mdp_dd_vars(mdp: &mut SymbolicMDP) {
     mdp.nd_sel_var_indices = nd_sel_var_indices;
     mdp.nd_local_var_indices = nd_local_var_indices;
     mdp.nd_var_indices = nd_var_indices;
-    mdp.nd_var_set.set(nd_var_set);
+    mdp.set_nd_var_set(nd_var_set);
 
     // Allocate interleaved (curr, next) state variables below nondeterministic vars.
     mdp.state.allocate_state_vars(&mdp.ast.modules);
@@ -545,7 +545,7 @@ fn translate_mdp(mdp: &mut SymbolicMDP) {
         sel_idx += 1;
     }
 
-    mdp.transitions.replace(transitions.get());
+    mdp.set_transitions(transitions.get());
 }
 
 /// Top-level symbolic MDP construction pipeline.

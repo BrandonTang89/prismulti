@@ -22,7 +22,7 @@ fn construct_symbolic_mdp(
 fn assert_valid_mdp_distributions(mdp: &SymbolicMDP) {
     protected_add!(
         row_sums,
-        dd::add_sum_abstract(mdp.transitions.get(), mdp.state.next_var_set.get())
+        dd::add_sum_abstract(mdp.transitions(), mdp.next_var_set())
     );
     protected_add!(expected_sums, dd::bdd_to_add(mdp.get_valid_choices()));
     assert!(
@@ -46,10 +46,10 @@ fn mdp_robot_constr() {
 
     // Nondeterministic variables must sit above all state variables.
     let max_nd_var = *mdp.nd_var_indices.iter().max().unwrap();
-    let min_curr_var = *mdp.state.curr_var_indices.iter().min().unwrap();
+    let min_curr_var = *mdp.curr_var_indices.iter().min().unwrap();
     assert!(max_nd_var < min_curr_var);
 
-    let stats = dd::add_stats(mdp.transitions.get(), mdp.total_variable_count());
+    let stats = dd::add_stats(mdp.transitions(), mdp.total_variable_count());
     assert_eq!(mdp.reachable_state_count(), 6);
     assert_eq!(mdp.valid_choice_count(), 10);
     assert_eq!(stats.minterms, 16);
@@ -69,7 +69,7 @@ fn mdp_simple_mdp_constr() {
     assert_eq!(mdp.nd_local_var_indices.len(), 4);
     assert_eq!(mdp.nd_variable_count(), 4);
 
-    let stats = dd::add_stats(mdp.transitions.get(), mdp.total_variable_count());
+    let stats = dd::add_stats(mdp.transitions(), mdp.total_variable_count());
     assert_eq!(mdp.reachable_state_count(), 10);
     assert_eq!(mdp.valid_choice_count(), 15);
     assert_eq!(stats.minterms, 20);
@@ -118,11 +118,11 @@ module m2 = m1 [ x1=x2, a1=a2 ] endmodule
     //   (cmd1, cmd0): 1 * 2 = 2 targets (probs 0.2, 0.8)
     //   (cmd1, cmd1): 1 * 1 = 1 target  (prob 1.0)
     // Plus 2 + 2 + 4 = 8 deterministic transitions from (0,1), (1,0), (1,1) -> 17 total minterms.
-    let stats = dd::add_stats(mdp.transitions.get(), mdp.total_variable_count());
+    let stats = dd::add_stats(mdp.transitions(), mdp.total_variable_count());
     assert_eq!(stats.minterms, 17);
 
     // Check product probability 0.2 * 0.2 = 0.04 and 0.8 * 0.8 = 0.64 appear as terminals.
-    let terminals = dd::terminal_values(mdp.transitions.get());
+    let terminals = dd::terminal_values(mdp.transitions());
     assert!(
         terminals.iter().any(|&v| (v - 0.04).abs() < 1e-12),
         "expected product probability 0.04 in terminals {:?}",
@@ -163,17 +163,14 @@ endmodule
     assert_eq!(mdp.valid_choice_count(), 4);
 
     // Minterms: s=0 ([a]: 2, [b]: 1) + s=1 ([a]: 1) + s=2 (self-loop: 1) = 5.
-    let stats = dd::add_stats(mdp.transitions.get(), mdp.total_variable_count());
+    let stats = dd::add_stats(mdp.transitions(), mdp.total_variable_count());
     assert_eq!(stats.minterms, 5);
 
     // Verify s=2's choice is strictly at nd_zero.
-    protected_bdd!(
-        nd_zero,
-        dd::encode_zero_bdd(&mdp.state.mgr, &mdp.nd_var_indices)
-    );
+    protected_bdd!(nd_zero, dd::encode_zero_bdd(mdp.mgr(), &mdp.nd_var_indices));
     protected_bdd!(
         s2_bdd,
-        dd::encode_index_bdd(&mdp.state.mgr, &mdp.state.curr_name_to_indices["s"], 2)
+        dd::encode_index_bdd(mdp.mgr(), &mdp.curr_name_to_indices["s"], 2)
     );
     protected_bdd!(
         s2_choices,
@@ -205,7 +202,7 @@ endmodule
     assert_eq!(mdp.valid_choice_count(), 2);
 
     // s=0 has 2 transitions, s=1 gets 1 dead-end self-loop -> 3 minterms.
-    let stats = dd::add_stats(mdp.transitions.get(), mdp.total_variable_count());
+    let stats = dd::add_stats(mdp.transitions(), mdp.total_variable_count());
     assert_eq!(stats.minterms, 3);
 
     assert_valid_mdp_distributions(&mdp);
@@ -237,7 +234,7 @@ fn assert_file_mdp_construction(
         "{model_path}: valid choices mismatch"
     );
 
-    let stats = dd::add_stats(mdp.transitions.get(), mdp.total_variable_count());
+    let stats = dd::add_stats(mdp.transitions(), mdp.total_variable_count());
     assert_eq!(
         stats.minterms, expected_minterms,
         "{model_path}: transition minterms mismatch"

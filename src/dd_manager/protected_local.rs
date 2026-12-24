@@ -1,3 +1,5 @@
+use std::marker::PhantomPinned;
+
 use sylvan_sys::MTBDD;
 use sylvan_sys::mtbdd::{Sylvan_mtbdd_protect, Sylvan_mtbdd_unprotect};
 
@@ -8,45 +10,72 @@ use sylvan_sys::mtbdd::{Sylvan_mtbdd_protect, Sylvan_mtbdd_unprotect};
 #[derive(Debug)]
 pub struct ProtectedLocal {
     slot: MTBDD,
+    protected: bool,
+    _pinned: PhantomPinned,
 }
 
 impl ProtectedLocal {
     /// Creates a stack-local slot without registering protection yet.
+    #[doc(hidden)]
     pub fn new(initial: MTBDD) -> Self {
-        Self { slot: initial }
+        Self {
+            slot: initial,
+            protected: false,
+            _pinned: PhantomPinned,
+        }
     }
 
     #[inline]
     /// Registers this local slot with Sylvan protection.
+    #[doc(hidden)]
     pub fn protect(&mut self) {
+        debug_assert!(
+            !self.protected,
+            "ProtectedLocal::protect called more than once"
+        );
         unsafe {
             Sylvan_mtbdd_protect(&mut self.slot as *mut MTBDD);
         }
+        self.protected = true;
     }
 
     #[inline]
     /// Returns the current node value.
     pub fn get(&self) -> MTBDD {
+        debug_assert!(
+            self.protected,
+            "ProtectedLocal::get called before protect()"
+        );
         self.slot
     }
 
     #[inline]
     /// Updates the local node value.
     pub fn set(&mut self, value: MTBDD) {
+        debug_assert!(
+            self.protected,
+            "ProtectedLocal::set called before protect()"
+        );
         self.slot = value;
     }
 
     #[inline]
     /// Replaces and returns the previous node value.
     pub fn replace(&mut self, value: MTBDD) -> MTBDD {
+        debug_assert!(
+            self.protected,
+            "ProtectedLocal::replace called before protect()"
+        );
         std::mem::replace(&mut self.slot, value)
     }
 }
 
 impl Drop for ProtectedLocal {
     fn drop(&mut self) {
-        unsafe {
-            Sylvan_mtbdd_unprotect(&mut self.slot as *mut MTBDD);
+        if self.protected {
+            unsafe {
+                Sylvan_mtbdd_unprotect(&mut self.slot as *mut MTBDD);
+            }
         }
     }
 }
@@ -59,6 +88,7 @@ pub struct ProtectedBddLocal {
 impl ProtectedBddLocal {
     /// __Do not call this directly__ \
     /// Use the `protected_bdd!` macro to create a new protected BDD slot
+    #[doc(hidden)]
     pub fn new(initial: super::BddNode) -> Self {
         Self {
             local: ProtectedLocal::new(initial.0),
@@ -67,6 +97,7 @@ impl ProtectedBddLocal {
 
     #[inline]
     /// Registers this local BDD slot with Sylvan protection.
+    #[doc(hidden)]
     pub fn protect(&mut self) {
         self.local.protect();
     }
@@ -98,6 +129,7 @@ pub struct ProtectedMapLocal {
 impl ProtectedMapLocal {
     /// __Do not call this directly__ \
     /// Use the `protected_map!` macro to create a new protected BDD map slot with automatic protection.
+    #[doc(hidden)]
     pub fn new(initial: super::BddMap) -> Self {
         Self {
             local: ProtectedLocal::new(initial.0),
@@ -106,6 +138,7 @@ impl ProtectedMapLocal {
 
     #[inline]
     /// Registers this local map slot with Sylvan protection.
+    #[doc(hidden)]
     pub fn protect(&mut self) {
         self.local.protect();
     }
@@ -137,6 +170,7 @@ pub struct ProtectedVarSetLocal {
 impl ProtectedVarSetLocal {
     /// __Do not call this directly__ \
     /// Use the `protected_var_set!` macro to create a new protected variable set slot
+    #[doc(hidden)]
     pub fn new(initial: super::VarSet) -> Self {
         Self {
             local: ProtectedLocal::new(initial.0),
@@ -145,6 +179,7 @@ impl ProtectedVarSetLocal {
 
     #[inline]
     /// Registers this local variable-set slot with Sylvan protection.
+    #[doc(hidden)]
     pub fn protect(&mut self) {
         self.local.protect();
     }
@@ -176,6 +211,7 @@ pub struct ProtectedAddLocal {
 impl ProtectedAddLocal {
     /// __Do not call this directly__ \
     /// Use the `protected_add!` macro to create a new protected add slot with automatic protection.
+    #[doc(hidden)]
     pub fn new(initial: super::AddNode) -> Self {
         Self {
             local: ProtectedLocal::new(initial.0),
@@ -184,6 +220,7 @@ impl ProtectedAddLocal {
 
     #[inline]
     /// Registers this local ADD slot with Sylvan protection.
+    #[doc(hidden)]
     pub fn protect(&mut self) {
         self.local.protect();
     }

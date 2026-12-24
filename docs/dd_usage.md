@@ -55,14 +55,16 @@ This avoids protecting a pointer before a move of the local binding.
 
 Source: `src/dd_manager/protected_slot.rs`
 
-- `ProtectedSlot` stores `MTBDD` inside a `Box<MTBDD>`.
+- `ProtectedSlot` stores `MTBDD` in a heap-allocated `NonNull<MTBDD>` slot
+  (created via `Box::into_raw` and freed in `Drop` after unprotecting).
 - It protects eagerly in `new(...)` and unprotects in `Drop`.
-- Because the value is boxed, the protected pointer stays stable even if the
-  wrapper itself is moved.
+- Because the value is heap-allocated via a raw pointer, the protected address
+  stays stable across moves without `Box` `noalias` aliasing hazards.
 - Typed wrappers:
   - `ProtectedBddSlot`
   - `ProtectedAddSlot`
   - `ProtectedVarSetSlot`
+  - `ProtectedMapSlot`
 
 Use this for fields that must stay rooted across many operations (for example,
 roots stored in `SymbolicDTMC`).
