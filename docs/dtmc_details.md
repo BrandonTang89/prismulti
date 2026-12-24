@@ -16,6 +16,8 @@ As syntactic sugar, we allow commands without an action label. Such commands are
 
 Compared to normal prism, we do not support global variables and require that the model have a unique initial state. For variables without an `init` value, the lowest value/false is the default initial value.
 
+**Restriction on `NaN` / `±Inf` values:** Arithmetic expressions in guards, update probabilities, assignments, and state formulas must not produce IEEE-754 `NaN` or `±Inf` values (for example, via division by zero) for *any* state-variable bit encoding—**even on unreachable states or out-of-range variable bit patterns**. Expressions are symbolically translated over the full DD bit-vector domain prior to reachability filtering, `dd::add_divide` performs unguarded `f64` division, and `NaN` leaves break comparison operators (`=`, `<=`, `>=` evaluate to `true` because they negate strict `<`/`>` thresholds) as well as utilities such as `dd::terminal_values`.
+
 Lastly, if there are any states with no enabled actions, we call them "dead-end" states and add a self-loop with probability 1 to them. This is to ensure that the transition relation is total, i.e. the sum of probabilities of outgoing transitions from any state is 1.
 
 ### Property Syntax

@@ -1,0 +1,12 @@
+// Source: prismmodelchecker/prism
+//   prism-tests/functionality/verify/dtmcs/bounded-reach/bounded-reach-2.prism.props
+// Supported subset (excluding `=k`, `[l,u]`, `>=k` bounds).
+
+// RESULT: 0.984375
+P=? [ F skip=1 ]
+
+// RESULT: 1.0
+P=? [ F s=6 ]
+
+// RESULT: 0.015625
+P=? [ (skip=0) U s=6 ]

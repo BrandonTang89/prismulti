@@ -1,0 +1,61 @@
+// Source: prismmodelchecker/prism
+//   prism-tests/functionality/verify/dtmcs/bounded-reach/bounded-reach-1.prism.props
+// Supported `<=k` and `<k` subset (excluding `>`, `>=`, `[l,u]`, `=k` bounds).
+// Negative-bound error cases (`G<0`, `F<0`) are tested separately in Rust.
+
+// ------ Bounds for Globally ----------------
+
+// RESULT: 1.0
+P=? [ G<1 s<2 ]
+// RESULT: 1.0
+P=? [ G<2 s<2 ]
+// RESULT: 0.0
+P=? [ G<3 s<2 ]
+// RESULT: 0.0
+P=? [ G<4 s<2 ]
+
+// RESULT: 1.0
+P=? [ G<=0 s<2 ]
+// RESULT: 1.0
+P=? [ G<=1 s<2 ]
+// RESULT: 0.0
+P=? [ G<=2 s<2 ]
+// RESULT: 0.0
+P=? [ G<=3 s<2 ]
+// RESULT: 0.0
+P=? [ G<=4 s<2 ]
+
+// ------ Bounds for Finally ----------------
+
+// RESULT: 0.0
+P=? [ F<1 s=2 ]
+// RESULT: 0.0
+P=? [ F<2 s=2 ]
+// RESULT: 1.0
+P=? [ F<3 s=2 ]
+// RESULT: 1.0
+P=? [ F<4 s=2 ]
+
+// RESULT: 0.0
+P=? [ F<=0 s=2 ]
+// RESULT: 0.0
+P=? [ F<=1 s=2 ]
+// RESULT: 1.0
+P=? [ F<=2 s=2 ]
+// RESULT: 1.0
+P=? [ F<=3 s=2 ]
+// RESULT: 1.0
+P=? [ F<=4 s=2 ]
+
+// ------ Bounds for Release ----------------
+
+// RESULT: 1.0
+P=? [ false R<3 s<3 ]
+// RESULT: 0.0
+P=? [ false R<=3 s<3 ]
+// RESULT: 1.0
+P=? [ false R<=1 true ]
+// RESULT: 0.0
+P=? [ false R<1 false ]
+// RESULT: 0.0
+P=? [ true R<1 false ]

@@ -3,6 +3,7 @@ use prismulti::analyze::analyse_dtmc;
 use prismulti::constr_symbolic::build_symbolic_dtmc;
 use prismulti::dd_manager::dd;
 use prismulti::parser::parse_dtmc;
+use prismulti::protected_add;
 use prismulti::symbolic_dtmc::SymbolicDTMC;
 use std::collections::HashMap;
 
@@ -19,6 +20,21 @@ fn construct_symbolic_dtmc(
     let info = analyse_dtmc(&mut ast, const_overrides)?;
     let symbolic_dtmc = build_symbolic_dtmc(ast, info);
     Ok(symbolic_dtmc)
+}
+
+/// Symbolically verifies that for every reachable state `s`,
+/// `sum_{s'} P(s, s') == 1.0`, and for every unreachable state, the sum is `0.0`.
+fn assert_valid_dtmc_distributions(dtmc: &SymbolicDTMC) {
+    protected_add!(
+        row_sums,
+        dd::add_sum_abstract(dtmc.transitions.get(), dtmc.state.next_var_set.get())
+    );
+    protected_add!(expected_sums, dd::bdd_to_add(dtmc.get_reachable_bdd()));
+    assert!(
+        dd::add_equal_sup_norm(row_sums.get(), expected_sums.get(), dd::epsilon()),
+        "DTMC transition row sums must equal 1.0 on reachable states and 0.0 elsewhere; got terminals {:?}",
+        dd::terminal_values(row_sums.get())
+    );
 }
 
 fn test_construction(
@@ -62,6 +78,8 @@ fn test_construction(
         "Expected {} reachable states, got {}",
         expected_reachable_states, num_reachable
     );
+
+    assert_valid_dtmc_distributions(&symbolic_dtmc);
 }
 
 #[test]
@@ -143,4 +161,136 @@ fn dtmc_simple2_constr() {
         9,
         6,
     );
+}
+
+fn assert_file_dtmc_construction(
+    model_path: &str,
+    consts: &[(&str, &str)],
+    expected_states: u64,
+    expected_minterms: Option<u64>,
+) {
+    let model_str = read_model_file(model_path).expect("Failed to read DTMC model file");
+    let const_overrides: HashMap<String, String> = consts
+        .iter()
+        .map(|&(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let dtmc = construct_symbolic_dtmc(&model_str, &const_overrides)
+        .expect("Failed to construct symbolic DTMC");
+
+    assert_eq!(
+        dtmc.reachable_state_count(),
+        expected_states,
+        "{model_path}: reachable states mismatch"
+    );
+
+    let stats = dd::add_stats(dtmc.transitions.get(), dtmc.total_variable_count());
+    if let Some(expected) = expected_minterms {
+        assert_eq!(
+            stats.minterms, expected,
+            "{model_path}: transition minterms mismatch"
+        );
+    }
+
+    assert_valid_dtmc_distributions(&dtmc);
+}
+
+#[test]
+fn dtmc_tier1_official_prism_tests_constr() {
+    // `pctl_until.prism`: s=4 is unreachable -> 4 reachable states, 5 transitions.
+    assert_file_dtmc_construction("tests/dtmc/pctl_until.prism", &[], 4, Some(5));
+    // `bounded_reach_1.prism`: linear chain 0..4 -> 5 states, 5 transitions.
+    assert_file_dtmc_construction("tests/dtmc/bounded_reach_1.prism", &[], 5, Some(5));
+    // `bounded_reach_2.prism`: (6,1) & (7,1) unreachable -> 14 states, 26 transitions.
+    assert_file_dtmc_construction("tests/dtmc/bounded_reach_2.prism", &[], 14, Some(26));
+}
+
+#[test]
+fn dtmc_tier2_leader4_4_constr() {
+    // Matches PRISM's published `leader_sync4_4`: 812 states, 1067 transitions.
+    assert_file_dtmc_construction("tests/dtmc/leader4_4.prism", &[], 812, Some(1067));
+}
+
+#[test]
+fn dtmc_tier2_crowds_constr() {
+    // Matches PRISM's published `crowds` (TotalRuns=3, CrowdSize=5): 1198 states.
+    assert_file_dtmc_construction(
+        "tests/dtmc/crowds.prism",
+        &[("TotalRuns", "3"), ("CrowdSize", "5")],
+        1198,
+        None,
+    );
+}
+
+#[test]
+fn dtmc_concurrent_actions_uniform_normalization() {
+    let model = r#"
+dtmc
+
+module m1
+    x : [0..2] init 0;
+    [a] x=0 -> (x'=1);
+    []  x=0 -> (x'=2);
+    []  x=1 -> (x'=1);
+    []  x=2 -> (x'=2);
+endmodule
+
+module m2
+    y : [0..1] init 0;
+    [b] y=0 -> (y'=1);
+    []  y=1 -> (y'=1);
+endmodule
+"#;
+
+    let dtmc =
+        construct_symbolic_dtmc(model, &HashMap::new()).expect("Failed to construct symbolic DTMC");
+
+    // At (0,0): 3 actions enabled ([a], async m1, [b]) -> 1/3 each.
+    // At (1,0) and (2,0): 2 actions enabled (async m1 self-loop, [b]) -> 1/2 each.
+    // At (0,1): 3 actions enabled ([a], async m1, async m2 self-loop) -> 1/3 each.
+    // At (1,1) and (2,1): 2 actions enabled (both self-loops) -> merged into 1.0 self-loop.
+    assert_eq!(dtmc.reachable_state_count(), 6);
+    assert_valid_dtmc_distributions(&dtmc);
+
+    let terminals = dd::terminal_values(dtmc.transitions.get());
+    assert!(
+        terminals.iter().any(|&v| (v - (1.0 / 3.0)).abs() < 1e-12),
+        "expected uniform 1/3 probability in terminals {:?}",
+        terminals
+    );
+    assert!(
+        terminals.iter().any(|&v| (v - 0.5).abs() < 1e-12),
+        "expected uniform 1/2 probability in terminals {:?}",
+        terminals
+    );
+}
+
+#[test]
+fn dtmc_dead_end_adds_self_loop_and_filters_unreachable() {
+    let model = r#"
+dtmc
+
+module m
+    s : [0..3] init 0;
+    [] s=0 -> 0.25 : (s'=1) + 0.75 : (s'=2);
+    [] s=1 -> 1.0 : (s'=0);
+    // s=2 is a reachable dead-end state; s=3 is unreachable.
+    [] s=3 -> 1.0 : (s'=3);
+endmodule
+"#;
+
+    let dtmc =
+        construct_symbolic_dtmc(model, &HashMap::new()).expect("Failed to construct symbolic DTMC");
+
+    // Reachable: {0, 1, 2} (s=3 filtered out).
+    // Transitions: s=0 (2) + s=1 (1) + s=2 (1 added dead-end self-loop) = 4 minterms.
+    assert_eq!(dtmc.reachable_state_count(), 3);
+    let stats = dd::add_stats(dtmc.transitions.get(), dtmc.total_variable_count());
+    assert_eq!(stats.minterms, 4);
+
+    // transitions_01 must also include the 4 transitions (including s=2's self-loop).
+    let t01_minterms =
+        dd::bdd_count_minterms(dtmc.get_transitions_01(), dtmc.total_variable_count());
+    assert_eq!(t01_minterms, 4);
+
+    assert_valid_dtmc_distributions(&dtmc);
 }

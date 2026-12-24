@@ -269,7 +269,7 @@ fn translate_module(
             ident.set(dd::bdd_and(ident.get(), eq.get()));
         }
     }
-    let ident = dd::bdd_to_add(ident.get());
+    let ident = ProtectedAddSlot::new(dd::bdd_to_add(ident.get()));
 
     let mut async_commands = Vec::new();
     let mut commands_by_action: HashMap<String, Vec<SymbolicCommand>> = HashMap::new();
@@ -286,7 +286,7 @@ fn translate_module(
     }
 
     SymbolicModule {
-        ident: ProtectedAddSlot::new(ident),
+        ident,
         async_commands,
         commands_by_action,
     }

@@ -1,0 +1,7 @@
+// Source: prismmodelchecker/prism-benchmarks
+//   models/dtmcs/crowds/positive.pctl
+// Adapted: removed property name prefix and trailing `;`.
+//
+// Probability that the adversary observes the real sender more than once.
+// RESULT (TotalRuns=3, CrowdSize=5): 0.052962534914338694
+P=? [ F observe0>1 ]

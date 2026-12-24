@@ -11,6 +11,8 @@ Commands without an action label (`[]`) act as module-private asynchronous trans
 
 States with no available actions are called "dead-end" states. We add a self-loop with probability 1 to each dead-end state to ensure that the transition relation is total.
 
+**Restriction on `NaN` / `±Inf` values:** As with DTMCs, arithmetic expressions in guards, update probabilities, assignments, and state formulas must not produce IEEE-754 `NaN` or `±Inf` values (e.g., via division by zero) for *any* state-variable bit encoding—**even on unreachable states or out-of-range variable bit patterns**. Expressions are translated over the full DD bit-vector domain before reachability filtering, `dd::add_divide` performs unguarded `f64` division, and `NaN` leaves break `=`, `<=`, `>=` comparisons (which negate strict `<`/`>` thresholds) and utilities like `dd::terminal_values`.
+
 ### Semantic Analysis Notes
 Unlabeled commands remain unmutated (`labels == []`) in the AST and are tracked separately from explicit actions in `BasicModelInfo` (`explicit_actions`, `modules_of_act`, `act_cmd_counts`, `async_cmd_counts`). This avoids synthetic label collisions and keeps the AST clean for future features like transition rewards (`[]`), SMGs, and CSGs. Renamed modules simultaneously rename variables, expressions, and explicit action labels while leaving unlabeled commands unlabeled.
 
