@@ -1,0 +1,21 @@
+// Source: prismmodelchecker/prism
+//   prism-examples/mdps/consensus/coin.props
+// Adapted for prismulti: rewritten `P>=1 [ F "finished" ]` to `Pmin=?`,
+// removed named reward properties `R{"steps"}...`.
+
+const int k;
+
+// C1 (with probability 1, all N processes finish the protocol) (RESULT: 1.0)
+Pmin=? [ F "finished" ]
+
+// C2 (minimum probability that the protocol finishes with all coins equal to v)
+// Analytic bound is (K-1)/(2*K)
+Pmin=? [ F "finished"&"all_coins_equal_0" ]
+Pmin=? [ F "finished"&"all_coins_equal_1" ]
+
+// Max probability of finishing protocol with coins not all equal
+Pmax=? [ F "finished"&!"agree" ]
+
+// Min/max probability of finishing within k steps
+Pmin=? [ F<=k "finished" ]
+Pmax=? [ F<=k "finished" ]

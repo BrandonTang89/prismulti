@@ -1,0 +1,6 @@
+// Source: prismmodelchecker/prism
+//   prism-tests/functionality/verify/mdps/reach/mdp_ii_accuracy.prism.props
+// Adapted for prismulti: removed trailing ';' and LTL conjunction property.
+
+// RESULT: 10/11
+Pmax=? [ F s=1 ]

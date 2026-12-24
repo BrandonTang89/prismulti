@@ -249,4 +249,39 @@ mod tests {
             "expected min value 0.2, got {value}"
         );
     }
+
+    #[test]
+    fn encode_index_bdd_empty_vars_returns_one() {
+        let mgr = DDManager::new();
+        protected_bdd!(cube, dd::encode_index_bdd(&mgr, &[], 0));
+        assert_eq!(cube.get(), dd::bdd_one());
+        protected_bdd!(zero_cube, dd::encode_zero_bdd(&mgr, &[]));
+        assert_eq!(zero_cube.get(), dd::bdd_one());
+    }
+
+    #[test]
+    fn encode_index_bdd_matches_expected_binary_assignment() {
+        let mut mgr = DDManager::new();
+        let v0 = mgr.new_var();
+        let v1 = mgr.new_var();
+        let v2 = mgr.new_var();
+
+        // 5 in binary (LSB..MSB) is [1, 0, 1].
+        protected_bdd!(cube, dd::encode_index_bdd(&mgr, &[v0, v1, v2], 5));
+        assert_eq!(dd::bdd_count_minterms(cube.get(), 3), 1);
+
+        let witness = dd::extract_leftmost_path_from_bdd(&mgr, cube.get())
+            .expect("encoded index cube must be satisfiable");
+        assert_eq!(witness, vec![1, 0, 1]);
+    }
+
+    #[test]
+    fn bdd_exists_abstract_with_empty_var_set_is_identity() {
+        let mut mgr = DDManager::new();
+        let x0 = mgr.new_var();
+        protected_bdd!(f, dd::bdd_var(&mgr, x0));
+        crate::protected_var_set!(empty, dd::var_set_empty());
+        protected_bdd!(res, dd::bdd_exists_abstract(f.get(), empty.get()));
+        assert_eq!(res.get(), f.get());
+    }
 }

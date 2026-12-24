@@ -1,0 +1,10 @@
+// Source: prismmodelchecker/prism
+//   prism-tests/functionality/verify/mdps/reach/safety-fig9.prism.props
+// Adapted for prismulti: rewritten `1 - Pmax=? [ F "A_A_err_acc" ];` (0.8)
+// into direct probabilistic queries.
+
+// RESULT: 0.2
+Pmax=? [ F "A_A_err_acc" ]
+
+// RESULT: 0.8
+Pmin=? [ G !"A_A_err_acc" ]

@@ -290,9 +290,10 @@ fn main() {
             }
 
             let analyzed = analyse_mdp(&mut ast, &const_overrides);
-            match analyzed {
+            let info = match analyzed {
                 Ok(info) => {
                     print_analysis_summary(&ast, &info);
+                    info
                 }
                 Err(e) => {
                     eprintln!("Model analysis failed: {e}");
@@ -300,8 +301,17 @@ fn main() {
                 }
             };
 
+            let mut symbolic_mdp = prismulti::constr_symbolic::build_symbolic_mdp(ast, info);
+
+            println!("Symbolic MDP:\n  {}", symbolic_mdp.describe().join("  "));
+
+            if symbolic_mdp.ast.properties.is_empty() {
+                info!("No properties found; skipping model checking");
+                return;
+            }
+
             info!(
-                "MDP parsing and analysis complete; symbolic MDP construction is not implemented yet"
+                "Symbolic MDP construction complete; MDP property checking is not implemented yet"
             );
         }
     }

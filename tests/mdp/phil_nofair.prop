@@ -1,0 +1,14 @@
+// Source: prismmodelchecker/prism
+//   prism-examples/mdps/phil/nofair/phil.props
+// Adapted for prismulti: replaced `filter(forall, ...)` and reward properties
+// with initial-state probabilistic queries.
+
+const int K;
+
+// Eventually some philosopher eats (RESULT: 1.0)
+Pmin=? [ F "eat" ]
+Pmax=? [ F "eat" ]
+
+// Min/max probability some philosopher eats within K steps
+Pmin=? [ F<=K "eat" ]
+Pmax=? [ F<=K "eat" ]

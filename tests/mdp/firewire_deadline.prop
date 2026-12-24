@@ -1,0 +1,6 @@
+// Source: prismmodelchecker/prism
+//   prism-examples/mdps/firewire/abst/deadline.props
+// Imported verbatim.
+
+// deadline property
+Pmin=? [ true U (s=10) ]

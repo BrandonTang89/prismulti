@@ -1,0 +1,13 @@
+// Source: prismmodelchecker/prism
+//   prism-examples/mdps/leader_async/leader.props
+// Adapted for prismulti: removed filter and reward queries; rewritten
+// `P>=1 [ F "elected" ]` to quantitative `Pmin=? [ F "elected" ]`.
+
+const int K;
+
+// with probability 1 eventually a leader is elected (RESULT: 1.0)
+Pmin=? [ F "elected" ]
+
+// min/max probability leader is elected within K steps
+Pmin=? [ F<=K "elected" ]
+Pmax=? [ F<=K "elected" ]

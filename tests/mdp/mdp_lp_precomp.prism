@@ -1,0 +1,17 @@
+// Source: prismmodelchecker/prism
+//   prism-tests/functionality/verify/mdps/reach/mdp_lp_precomp.prism
+// Imported verbatim.
+//
+// MDP where precomputation (prob0/prob1) fully resolves all states before
+// numeric iteration: s=0 has both a self-loop (Pmin=0) and a step to s=1 (Pmax=1).
+
+mdp
+
+module M
+    s : [0..1] init 0;
+
+    [] s=0 -> 1:(s'=0); // self-loop
+    [] s=0 -> 1:(s'=1); // -> target
+endmodule
+
+label "done" = s=1;

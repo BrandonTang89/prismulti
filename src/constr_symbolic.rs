@@ -3,15 +3,17 @@ use std::collections::{HashMap, HashSet};
 #[allow(unused_imports)]
 use tracing::{debug, info, trace};
 
-use crate::analyze::DTMCModelInfo;
+use crate::analyze::{BasicModelInfo, DTMCModelInfo, MDPModelInfo};
 use crate::ast::*;
 use crate::dd_manager::AddNode;
 use crate::dd_manager::dd;
 use crate::dd_manager::protected_slot::ProtectedAddSlot;
 use crate::protected_add;
 use crate::protected_bdd;
-use crate::reachability::compute_reachable_and_filter;
+use crate::reachability::{compute_reachable_and_filter, compute_reachable_and_filter_mdp};
 use crate::symbolic_dtmc::SymbolicDTMC;
+use crate::symbolic_mdp::SymbolicMDP;
+use crate::symbolic_state_space::SymbolicStateSpace;
 
 /// Internal symbolic representation of a single command.
 #[derive(Debug)]
@@ -31,128 +33,49 @@ struct SymbolicModule {
     commands_by_action: HashMap<String, Vec<SymbolicCommand>>,
 }
 
-/// Allocate DD variables for every model variable and build current/next cubes.
-fn allocate_dd_vars(dtmc: &mut SymbolicDTMC) {
-    for module in &dtmc.ast.modules {
-        for var_decl in &module.local_vars {
-            let var_name = &var_decl.name;
-            let num_bits = match &var_decl.var_type {
-                VarType::Bool => 1,
-                VarType::BoundedInt { lo, hi } => {
-                    let lo_val = match lo.as_ref() {
-                        Expr::IntLit(val) => *val,
-                        _ => panic!("Expected integer literal for variable bounds"),
-                    };
-                    let hi_val = match hi.as_ref() {
-                        Expr::IntLit(val) => *val,
-                        _ => panic!("Expected integer literal for variable bounds"),
-                    };
-                    let range_size = hi_val - lo_val + 1;
-                    match range_size {
-                        0 => panic!("Invalid variable bounds: lo must be <= hi"),
-                        1 => panic!("Variable '{}' has only one possible value", var_name),
-                        _ => (range_size - 1).ilog2() + 1,
-                    }
-                }
-            };
-
-            let mgr = &mut dtmc.mgr;
-
-            let mut curr_indices = Vec::with_capacity(num_bits as usize);
-            let mut next_indices = Vec::with_capacity(num_bits as usize);
-            for _ in 0..num_bits {
-                let curr = mgr.new_var();
-                let next = mgr.new_var();
-
-                curr_indices.push(curr);
-                next_indices.push(next);
-            }
-
-            for (i, &curr) in curr_indices.iter().enumerate() {
-                dtmc.dd_var_names
-                    .insert(curr, format!("{}_{}", var_name, i));
-            }
-            for (i, &next) in next_indices.iter().enumerate() {
-                dtmc.dd_var_names
-                    .insert(next, format!("{}'_{}", var_name, i));
-            }
-
-            dtmc.curr_name_to_indices
-                .insert(var_name.clone(), curr_indices);
-            dtmc.next_name_to_indices
-                .insert(var_name.clone(), next_indices);
-
-            trace!(
-                "Allocated var '{}' with curr BDD vars: {:?}",
-                var_name, dtmc.curr_name_to_indices[var_name]
-            );
-            trace!(
-                "Allocated var '{}' with next BDD vars: {:?}",
-                var_name, dtmc.next_name_to_indices[var_name]
-            );
-        }
+/// Number of bits required to distinguish `count` choices (`0` when `count <= 1`).
+fn bits_needed(count: usize) -> usize {
+    if count <= 1 {
+        0
+    } else {
+        (count - 1).ilog2() as usize + 1
     }
-
-    let mut curr_var_indices = Vec::new();
-    let mut next_var_indices = Vec::new();
-    for module in &dtmc.ast.modules {
-        for var_decl in &module.local_vars {
-            let var_name = &var_decl.name;
-            for (&curr, &next) in dtmc.curr_name_to_indices[var_name]
-                .iter()
-                .zip(dtmc.next_name_to_indices[var_name].iter())
-            {
-                curr_var_indices.push(curr);
-                next_var_indices.push(next);
-            }
-        }
-    }
-
-    let curr_var_set = dd::var_set_from_indices(&curr_var_indices);
-    dtmc.curr_var_set.set(curr_var_set);
-    let next_var_set = dd::var_set_from_indices(&next_var_indices);
-    dtmc.next_var_set.set(next_var_set);
-
-    dtmc.curr_to_next_map.set(dd::build_swap_map(
-        &dtmc.mgr,
-        &curr_var_indices,
-        &next_var_indices,
-    ));
-
-    dtmc.curr_var_indices = curr_var_indices;
-    dtmc.next_var_indices = next_var_indices;
 }
 
 /// Return ADD encoding of variable value (`curr` or `next`) with lower-bound offset.
-fn get_variable_encoding(dtmc: &mut SymbolicDTMC, var_name: &str, primed: bool) -> AddNode {
-    let (lo, _) = dtmc
-        .info
+fn get_variable_encoding(
+    state: &mut SymbolicStateSpace,
+    info: &BasicModelInfo,
+    var_name: &str,
+    primed: bool,
+) -> AddNode {
+    let (lo, _) = info
         .var_bounds
         .get(var_name)
         .unwrap_or_else(|| panic!("Variable '{}' not found in model info", var_name));
 
-    let mgr = &mut dtmc.mgr;
     protected_add!(offset_add, dd::add_const(*lo as f64));
     let variable_nodes = if primed {
-        &dtmc.next_name_to_indices[var_name]
+        state.next_name_to_indices[var_name].clone()
     } else {
-        &dtmc.curr_name_to_indices[var_name]
+        state.curr_name_to_indices[var_name].clone()
     };
-    protected_add!(encoding, dd::get_encoding(mgr, variable_nodes));
+    protected_add!(encoding, dd::get_encoding(&mut state.mgr, &variable_nodes));
     dd::add_plus(encoding.get(), offset_add.get())
 }
 
-/// Translate an AST expression to a referenced ADD node.
-///
-/// This is shared by symbolic construction and symbolic property checking to
-/// keep state-formula semantics consistent.
-pub fn translate_expr(expr: &Expr, dtmc: &mut SymbolicDTMC) -> AddNode {
+/// Translate an AST expression to a referenced ADD node using a shared state space.
+pub fn translate_expr_in_state(
+    expr: &Expr,
+    state: &mut SymbolicStateSpace,
+    info: &BasicModelInfo,
+) -> AddNode {
     match expr {
         Expr::IntLit(i) => dd::add_const(*i as f64),
         Expr::FloatLit(f) => dd::add_const(*f),
         Expr::BoolLit(b) => dd::add_const(if *b { 1.0 } else { 0.0 }),
-        Expr::Ident(name) => get_variable_encoding(dtmc, name, false),
-        Expr::PrimedIdent(name) => get_variable_encoding(dtmc, name, true),
+        Expr::Ident(name) => get_variable_encoding(state, info, name, false),
+        Expr::PrimedIdent(name) => get_variable_encoding(state, info, name, true),
         Expr::LabelRef(name) => {
             panic!(
                 "Unresolved label reference should not reach symbolic translation: \"{}\"",
@@ -160,7 +83,7 @@ pub fn translate_expr(expr: &Expr, dtmc: &mut SymbolicDTMC) -> AddNode {
             )
         }
         Expr::UnaryOp { op, operand } => {
-            protected_add!(value, translate_expr(operand, dtmc));
+            protected_add!(value, translate_expr_in_state(operand, state, info));
             match op {
                 UnOp::Not => {
                     protected_add!(one, dd::add_const(1.0));
@@ -173,8 +96,8 @@ pub fn translate_expr(expr: &Expr, dtmc: &mut SymbolicDTMC) -> AddNode {
             }
         }
         Expr::BinOp { lhs, op, rhs } => {
-            protected_add!(left, translate_expr(lhs, dtmc));
-            protected_add!(right, translate_expr(rhs, dtmc));
+            protected_add!(left, translate_expr_in_state(lhs, state, info));
+            protected_add!(right, translate_expr_in_state(rhs, state, info));
             match op {
                 BinOp::Plus => dd::add_plus(left.get(), right.get()),
                 BinOp::Minus => dd::add_minus(left.get(), right.get()),
@@ -218,13 +141,21 @@ pub fn translate_expr(expr: &Expr, dtmc: &mut SymbolicDTMC) -> AddNode {
             then_branch,
             else_branch,
         } => {
-            protected_add!(cond_expr, translate_expr(cond, dtmc));
+            protected_add!(cond_expr, translate_expr_in_state(cond, state, info));
             protected_bdd!(cond_add, dd::add_to_bdd(cond_expr.get()));
-            protected_add!(then_add, translate_expr(then_branch, dtmc));
-            protected_add!(else_add, translate_expr(else_branch, dtmc));
+            protected_add!(then_add, translate_expr_in_state(then_branch, state, info));
+            protected_add!(else_add, translate_expr_in_state(else_branch, state, info));
             dd::add_ite(cond_add.get(), then_add.get(), else_add.get())
         }
     }
+}
+
+/// Translate an AST expression to a referenced ADD node for a symbolic DTMC.
+///
+/// This is shared by symbolic construction and symbolic property checking to
+/// keep state-formula semantics consistent.
+pub fn translate_expr(expr: &Expr, dtmc: &mut SymbolicDTMC) -> AddNode {
+    translate_expr_in_state(expr, &mut dtmc.state, &dtmc.info)
 }
 
 /// If expression is of the form `(x' = ...)`, return `x`.
@@ -247,9 +178,10 @@ fn get_assign_target(expr: &Expr) -> Option<&str> {
 fn translate_update(
     update: &ProbUpdate,
     module_local_vars: &[String],
-    dtmc: &mut SymbolicDTMC,
+    state: &mut SymbolicStateSpace,
+    info: &BasicModelInfo,
 ) -> AddNode {
-    protected_add!(prob, translate_expr(&update.prob, dtmc));
+    protected_add!(prob, translate_expr_in_state(&update.prob, state, info));
 
     let assigned_vars: HashSet<String> = update
         .assignments
@@ -259,7 +191,10 @@ fn translate_update(
 
     protected_add!(assign, dd::add_const(1.0));
     for assignment in &update.assignments {
-        protected_add!(symbolic_update, translate_expr(assignment, dtmc));
+        protected_add!(
+            symbolic_update,
+            translate_expr_in_state(assignment, state, info)
+        );
         assign.set(dd::add_times(assign.get(), symbolic_update.get()));
     }
 
@@ -271,11 +206,11 @@ fn translate_update(
         if assigned_vars.contains(var_name) {
             continue;
         }
-        let curr_nodes = dtmc.curr_name_to_indices[var_name].clone();
-        let next_nodes = dtmc.next_name_to_indices[var_name].clone();
+        let curr_nodes = state.curr_name_to_indices[var_name].clone();
+        let next_nodes = state.next_name_to_indices[var_name].clone();
         for (curr, next) in curr_nodes.into_iter().zip(next_nodes) {
-            curr_var.replace(dd::bdd_var(&dtmc.mgr, curr));
-            next_var.replace(dd::bdd_var(&dtmc.mgr, next));
+            curr_var.replace(dd::bdd_var(&state.mgr, curr));
+            next_var.replace(dd::bdd_var(&state.mgr, next));
             eq.replace(dd::bdd_equals(curr_var.get(), next_var.get()));
             eq_add.replace(dd::bdd_to_add(eq.get()));
             assign.set(dd::add_times(assign.get(), eq_add.get()));
@@ -289,15 +224,16 @@ fn translate_update(
 fn translate_command(
     cmd: &Command,
     module_local_vars: &[String],
-    dtmc: &mut SymbolicDTMC,
+    state: &mut SymbolicStateSpace,
+    info: &BasicModelInfo,
 ) -> SymbolicCommand {
-    protected_add!(cmd_guard, translate_expr(&cmd.guard, dtmc));
+    protected_add!(cmd_guard, translate_expr_in_state(&cmd.guard, state, info));
 
     protected_add!(updates_sum, dd::add_zero());
     for update in &cmd.updates {
         protected_add!(
             symbolic_update,
-            translate_update(update, module_local_vars, dtmc)
+            translate_update(update, module_local_vars, state, info)
         );
         updates_sum.set(dd::add_plus(updates_sum.get(), symbolic_update.get()));
     }
@@ -307,8 +243,12 @@ fn translate_command(
     }
 }
 
-/// Translate one module into identity and per-action command transitions.
-fn translate_module(module: &Module, dtmc: &mut SymbolicDTMC) -> SymbolicModule {
+/// Translate one module into identity, asynchronous commands, and per-action commands.
+fn translate_module(
+    module: &Module,
+    state: &mut SymbolicStateSpace,
+    info: &BasicModelInfo,
+) -> SymbolicModule {
     let module_local_vars = module
         .local_vars
         .iter()
@@ -320,11 +260,11 @@ fn translate_module(module: &Module, dtmc: &mut SymbolicDTMC) -> SymbolicModule 
     protected_bdd!(next_var);
     protected_bdd!(eq);
     for var_name in module.local_vars.iter().map(|v| &v.name) {
-        let curr_nodes = dtmc.curr_name_to_indices[var_name].clone();
-        let next_nodes = dtmc.next_name_to_indices[var_name].clone();
+        let curr_nodes = state.curr_name_to_indices[var_name].clone();
+        let next_nodes = state.next_name_to_indices[var_name].clone();
         for (curr, next) in curr_nodes.into_iter().zip(next_nodes) {
-            curr_var.replace(dd::bdd_var(&dtmc.mgr, curr));
-            next_var.replace(dd::bdd_var(&dtmc.mgr, next));
+            curr_var.replace(dd::bdd_var(&state.mgr, curr));
+            next_var.replace(dd::bdd_var(&state.mgr, next));
             eq.replace(dd::bdd_equals(curr_var.get(), next_var.get()));
             ident.set(dd::bdd_and(ident.get(), eq.get()));
         }
@@ -334,14 +274,14 @@ fn translate_module(module: &Module, dtmc: &mut SymbolicDTMC) -> SymbolicModule 
     let mut async_commands = Vec::new();
     let mut commands_by_action: HashMap<String, Vec<SymbolicCommand>> = HashMap::new();
     for cmd in &module.commands {
-        let symbolic_cmd = translate_command(cmd, &module_local_vars, dtmc);
+        let symbolic_cmd = translate_command(cmd, &module_local_vars, state, info);
         match cmd.labels.as_slice() {
             [] => async_commands.push(symbolic_cmd),
             [act] => commands_by_action
                 .entry(act.clone())
                 .or_default()
                 .push(symbolic_cmd),
-            _ => panic!("DTMCs should have at most one label per command after analysis"),
+            _ => panic!("Models should have at most one label per command after analysis"),
         }
     }
 
@@ -353,17 +293,21 @@ fn translate_module(module: &Module, dtmc: &mut SymbolicDTMC) -> SymbolicModule 
 }
 
 /// Translate every module to symbolic form.
-fn translate_modules(dtmc: &mut SymbolicDTMC) -> HashMap<String, SymbolicModule> {
-    let modules = dtmc.ast.modules.clone();
+fn translate_modules(
+    modules: &[Module],
+    state: &mut SymbolicStateSpace,
+    info: &BasicModelInfo,
+) -> HashMap<String, SymbolicModule> {
     modules
         .iter()
-        .map(|module| (module.name.clone(), translate_module(module, dtmc)))
+        .map(|module| (module.name.clone(), translate_module(module, state, info)))
         .collect()
 }
 
 /// Build and normalize the global DTMC transition ADD.
 fn translate_dtmc(dtmc: &mut SymbolicDTMC) {
-    let symbolic_modules = translate_modules(dtmc);
+    let modules = dtmc.ast.modules.clone();
+    let symbolic_modules = translate_modules(&modules, &mut dtmc.state, &dtmc.info);
 
     protected_add!(transitions, dd::add_zero());
     for act in &dtmc.info.explicit_actions {
@@ -410,16 +354,206 @@ fn translate_dtmc(dtmc: &mut SymbolicDTMC) {
         transitions.set(dd::add_plus(transitions.get(), mod_trans.get()));
     }
 
-    transitions.set(dd::unif(transitions.get(), dtmc.next_var_set.get()));
+    transitions.set(dd::unif(transitions.get(), dtmc.state.next_var_set.get()));
     dtmc.transitions.replace(transitions.get());
 }
 
 /// Top-level symbolic DTMC construction pipeline.
 pub fn build_symbolic_dtmc(ast: DTMCAst, model_info: DTMCModelInfo) -> SymbolicDTMC {
     let mut dtmc = SymbolicDTMC::new(ast, model_info);
-    allocate_dd_vars(&mut dtmc);
+    dtmc.state.allocate_state_vars(&dtmc.ast.modules);
     translate_dtmc(&mut dtmc);
     info!("Constructed transition ADD");
     compute_reachable_and_filter(&mut dtmc);
     dtmc
+}
+
+/// Allocate MDP DD variables: nondeterministic choice bits (`A_sel`, `A_local`)
+/// at the top of the DD, followed by interleaved `(curr, next)` state bits.
+fn allocate_mdp_dd_vars(mdp: &mut SymbolicMDP) {
+    let num_explicit = mdp.info.explicit_actions.len();
+    let async_modules: Vec<String> = mdp
+        .info
+        .async_modules()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let num_async = async_modules.len();
+
+    let sel_bits = bits_needed(num_explicit + num_async);
+
+    let max_async_local_bits = async_modules
+        .iter()
+        .map(|m| bits_needed(mdp.info.async_cmd_count(m)))
+        .max()
+        .unwrap_or(0);
+
+    let max_explicit_local_bits = mdp
+        .info
+        .explicit_actions
+        .iter()
+        .map(|act| {
+            mdp.info.modules_of_act[act]
+                .iter()
+                .map(|m| bits_needed(mdp.info.cmd_count_for_action(act, m)))
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0);
+
+    let local_bits = max_async_local_bits.max(max_explicit_local_bits);
+
+    let mut nd_sel_var_indices = Vec::with_capacity(sel_bits);
+    for i in 0..sel_bits {
+        let var = mdp.state.mgr.new_var();
+        mdp.state.dd_var_names.insert(var, format!("nd_sel_{i}"));
+        nd_sel_var_indices.push(var);
+    }
+
+    let mut nd_local_var_indices = Vec::with_capacity(local_bits);
+    for i in 0..local_bits {
+        let var = mdp.state.mgr.new_var();
+        mdp.state.dd_var_names.insert(var, format!("nd_loc_{i}"));
+        nd_local_var_indices.push(var);
+    }
+
+    let mut nd_var_indices = Vec::with_capacity(sel_bits + local_bits);
+    nd_var_indices.extend_from_slice(&nd_sel_var_indices);
+    nd_var_indices.extend_from_slice(&nd_local_var_indices);
+
+    let nd_var_set = if nd_var_indices.is_empty() {
+        dd::var_set_empty()
+    } else {
+        dd::var_set_from_indices(&nd_var_indices)
+    };
+
+    trace!(
+        "Allocated MDP nondeterministic vars: sel {:?}, local {:?}",
+        nd_sel_var_indices, nd_local_var_indices
+    );
+
+    mdp.nd_sel_var_indices = nd_sel_var_indices;
+    mdp.nd_local_var_indices = nd_local_var_indices;
+    mdp.nd_var_indices = nd_var_indices;
+    mdp.nd_var_set.set(nd_var_set);
+
+    // Allocate interleaved (curr, next) state variables below nondeterministic vars.
+    mdp.state.allocate_state_vars(&mdp.ast.modules);
+}
+
+/// Build the 3D transition ADD slice for one mutually exclusive action group
+/// (either an explicit action `a` or an asynchronous module's unlabeled commands).
+fn build_mdp_action_group_trans<'a>(
+    mdp: &SymbolicMDP,
+    symbolic_modules: &'a HashMap<String, SymbolicModule>,
+    sel_idx: usize,
+    get_cmds: impl Fn(&str) -> Option<&'a [SymbolicCommand]>,
+) -> AddNode {
+    protected_add!(act_trans, dd::add_const(1.0));
+    let mut local_offset = 0usize;
+
+    for module_name in mdp.ast.modules.iter().map(|m| m.name.as_str()) {
+        if let Some(cmds) = get_cmds(module_name) {
+            let width = bits_needed(cmds.len());
+            let slice = &mdp.nd_local_var_indices[local_offset..local_offset + width];
+            local_offset += width;
+
+            protected_add!(mod_trans, dd::add_zero());
+            protected_bdd!(cmd_enc_bdd);
+            protected_add!(cmd_enc_add);
+            protected_add!(weighted_cmd);
+            for (j, cmd) in cmds.iter().enumerate() {
+                cmd_enc_bdd.replace(dd::encode_index_bdd(&mdp.state.mgr, slice, j));
+                cmd_enc_add.replace(dd::bdd_to_add(cmd_enc_bdd.get()));
+                weighted_cmd.replace(dd::add_times(cmd_enc_add.get(), cmd.transition.get()));
+                mod_trans.set(dd::add_plus(mod_trans.get(), weighted_cmd.get()));
+            }
+
+            act_trans.set(dd::add_times(act_trans.get(), mod_trans.get()));
+        } else {
+            act_trans.set(dd::add_times(
+                act_trans.get(),
+                symbolic_modules[module_name].ident.get(),
+            ));
+        }
+    }
+
+    protected_bdd!(
+        sel_bdd,
+        dd::encode_index_bdd(&mdp.state.mgr, &mdp.nd_sel_var_indices, sel_idx)
+    );
+    protected_bdd!(
+        unused_local_bdd,
+        dd::encode_zero_bdd(&mdp.state.mgr, &mdp.nd_local_var_indices[local_offset..])
+    );
+    protected_bdd!(
+        prefix_bdd,
+        dd::bdd_and(sel_bdd.get(), unused_local_bdd.get())
+    );
+    protected_add!(prefix_add, dd::bdd_to_add(prefix_bdd.get()));
+
+    dd::add_times(prefix_add.get(), act_trans.get())
+}
+
+/// Build the global 3D MDP transition ADD `T(s, a, s')` without `unif` normalization.
+fn translate_mdp(mdp: &mut SymbolicMDP) {
+    let modules = mdp.ast.modules.clone();
+    let symbolic_modules = translate_modules(&modules, &mut mdp.state, &mdp.info);
+
+    protected_add!(transitions, dd::add_zero());
+    let mut sel_idx = 0usize;
+
+    // Explicit actions (selectors 0 .. K-1).
+    for act in &mdp.info.explicit_actions {
+        trace!(
+            "Encoding MDP explicit action '{}' (sel={}) with modules {:?}",
+            act, sel_idx, mdp.info.modules_of_act[act]
+        );
+        protected_add!(
+            group_trans,
+            build_mdp_action_group_trans(mdp, &symbolic_modules, sel_idx, |module_name| {
+                symbolic_modules[module_name]
+                    .commands_by_action
+                    .get(act)
+                    .map(Vec::as_slice)
+            })
+        );
+        transitions.set(dd::add_plus(transitions.get(), group_trans.get()));
+        sel_idx += 1;
+    }
+
+    // Asynchronous unlabeled command groups per module (selectors K .. K+U-1).
+    let async_modules: Vec<String> = mdp
+        .info
+        .async_modules()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    for async_mod in &async_modules {
+        trace!(
+            "Encoding MDP async commands for module '{}' (sel={})",
+            async_mod, sel_idx
+        );
+        protected_add!(
+            group_trans,
+            build_mdp_action_group_trans(mdp, &symbolic_modules, sel_idx, |module_name| {
+                (module_name == async_mod.as_str())
+                    .then(|| symbolic_modules[module_name].async_commands.as_slice())
+            })
+        );
+        transitions.set(dd::add_plus(transitions.get(), group_trans.get()));
+        sel_idx += 1;
+    }
+
+    mdp.transitions.replace(transitions.get());
+}
+
+/// Top-level symbolic MDP construction pipeline.
+pub fn build_symbolic_mdp(ast: MDPAst, model_info: MDPModelInfo) -> SymbolicMDP {
+    let mut mdp = SymbolicMDP::new(ast, model_info);
+    allocate_mdp_dd_vars(&mut mdp);
+    translate_mdp(&mut mdp);
+    info!("Constructed MDP transition ADD");
+    compute_reachable_and_filter_mdp(&mut mdp);
+    mdp
 }

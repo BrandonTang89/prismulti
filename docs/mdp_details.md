@@ -30,4 +30,13 @@ psi := X phi                [Next state satisfies phi]
 ```
 where `phi` are expressions over state variables.
 
+### Symbolic Representation
+We represent an MDP as a 3D MTBDD $T(s, a, s') \in [0, 1]$ stored in [SymbolicMDP](../src/symbolic_mdp.rs), alongside its 0-1 support $T_{01}(s, a, s')$ and valid `(state, choice)` BDD $M(s, a) = \exists s'.\, T_{01}(s, a, s')$.
+
+Following Parker's thesis (Ch. 4.2), nondeterministic choice variables $A = (A_{\text{sel}}, A_{\text{local}})$ are allocated at the top of the DD ordering above the interleaved $(s_i, s'_i)$ state variables:
+- $A_{\text{sel}}$ selects between the $K + U$ mutually exclusive action groups (explicit actions plus modules with unlabeled commands).
+- $A_{\text{local}}$ is a shared local-choice pool sized to $\max(\max_m \text{bits}(|C_{m,\tau}|),\; \max_a \sum_{m \in \overline{M}_a} \text{bits}(|C_{m,a}|))$ so modules participating in the same synchronising action get disjoint local slices (producing the exact Cartesian product), while unused local bits are pinned to `0`.
+
+Reachability projects out $A$ once ($R_{01}(s, s') = \exists a.\, T_{01}(s, a, s')$) before running BFS; reachable dead-end states receive a single canonical self-loop at `nd_zero(a)` with probability 1.
+
 ### Algorithms

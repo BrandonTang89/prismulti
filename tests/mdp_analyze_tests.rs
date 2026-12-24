@@ -177,7 +177,7 @@ module m2 = m1 [ x1=x2, a1=a2 ] endmodule
     assert_eq!(info.modules_of_act["a2"], vec!["m2"]);
     assert_eq!(info.async_modules(), vec!["m1", "m2"]);
 
-    let mut symbolic = build_symbolic_dtmc(ast, info);
+    let symbolic = build_symbolic_dtmc(ast, info);
     // All 4 states (x1, x2) in {0,1}x{0,1} are reachable via asynchronous transitions.
     assert_eq!(symbolic.reachable_state_count(), 4);
 }

@@ -697,6 +697,38 @@ pub fn dump_bdd_dot(root: BddNode, path: &str, var_names: &HashMap<BDD, String>)
     dump_add_dot(AddNode(root.0), path, var_names)
 }
 
+/// Builds the BDD cube matching `vars` (LSB..MSB) to binary `index`.
+///
+/// Returns `bdd_one()` when `vars` is empty (requiring `index == 0`).
+pub fn encode_index_bdd(mgr: &DDManager, vars: &[BDDVAR], index: usize) -> BddNode {
+    debug_assert!(
+        vars.len() >= usize::BITS as usize || index < (1usize << vars.len()),
+        "index {index} does not fit in {} bits",
+        vars.len()
+    );
+
+    protected_bdd!(cube, bdd_one());
+    protected_bdd!(var_node);
+    protected_bdd!(lit);
+    for (bit, &var_idx) in vars.iter().enumerate() {
+        var_node.replace(bdd_var(mgr, var_idx));
+        if (index & (1usize << bit)) != 0 {
+            lit.replace(var_node.get());
+        } else {
+            lit.replace(bdd_not(var_node.get()));
+        }
+        cube.set(bdd_and(cube.get(), lit.get()));
+    }
+    cube.get()
+}
+
+/// Builds the all-zero BDD cube over `vars`.
+///
+/// Returns `bdd_one()` when `vars` is empty.
+pub fn encode_zero_bdd(mgr: &DDManager, vars: &[BDDVAR]) -> BddNode {
+    encode_index_bdd(mgr, vars, 0)
+}
+
 /// Builds an ADD that decodes a bit-vector assignment into its integer value.
 ///
 /// Bit order is little-endian with respect to `indices` (`indices[0]` is LSB).
