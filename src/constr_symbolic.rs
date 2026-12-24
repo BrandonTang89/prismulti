@@ -1,3 +1,14 @@
+//! Compositional symbolic construction of DTMC and MDP decision diagrams.
+//!
+//! Translates a semantically analyzed [`crate::ast::DTMCAst`] or [`crate::ast::MDPAst`]
+//! into a [`crate::symbolic_dtmc::SymbolicDTMC`] or [`crate::symbolic_mdp::SymbolicMDP`],
+//! allocating DD variables, building module transition ADDs, composing actions,
+//! and running reachability filtering:
+//! - [`build_symbolic_dtmc`]: builds 2D transition ADD `P(s, s')` with uniform action normalization.
+//! - [`build_symbolic_mdp`]: allocates top-level nondeterministic bits `(A_sel, A_local)` above
+//!   interleaved `(S, S')` state bits and builds the 3D transition ADD `T(s, a, s')` without
+//!   uniform normalization.
+
 use std::collections::{HashMap, HashSet};
 
 #[allow(unused_imports)]

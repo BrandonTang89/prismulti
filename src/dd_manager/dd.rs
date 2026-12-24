@@ -1,3 +1,8 @@
+//! Safe, typed wrappers around Sylvan BDD and MTBDD (ADD) operations.
+//!
+//! Callers are responsible for protecting argument nodes and rooting returned
+//! nodes across subsequent Sylvan calls (see crate-level DD usage notes).
+
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Write};
@@ -607,6 +612,7 @@ pub fn add_restrict(f: AddNode, c: BddNode) -> AddNode {
     ))
 }
 
+/// Zeroes out `f` on all assignments where `mask` is false (`ite(mask, f, 0.0)`).
 pub fn add_mask(f: AddNode, mask: BddNode) -> AddNode {
     protected_add!(zero, add_const(0.0));
     add_ite(mask, f, zero.get())
@@ -650,6 +656,7 @@ pub fn foreach_node<F: FnMut(MTBDD)>(root: MTBDD, mut f: F) {
     }
 }
 
+/// Returns the sorted, deduplicated floating-point terminal leaf values of `root`.
 pub fn terminal_values(root: AddNode) -> Vec<f64> {
     let mut out = Vec::new();
     foreach_node(root.0, |n| {

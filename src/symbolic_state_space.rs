@@ -1,3 +1,10 @@
+//! Shared symbolic state-space encoding and Sylvan DD manager wrapper.
+//!
+//! Embedded by both [`crate::symbolic_dtmc::SymbolicDTMC`] and
+//! [`crate::symbolic_mdp::SymbolicMDP`] to manage interleaved current/next state
+//! variables, swap maps, and lazily cached state-space BDDs (`init`, `reachable`,
+//! and `(curr == next)` identity).
+
 use std::cell::OnceCell;
 use std::collections::HashMap;
 

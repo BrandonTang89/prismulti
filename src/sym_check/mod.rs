@@ -26,9 +26,12 @@ use crate::dd_manager::{AddNode, BddNode, dd};
 use crate::symbolic_state_space::SymbolicStateSpace;
 use crate::{protected_add, protected_bdd};
 
+/// Outcome of evaluating a parsed model-checking property at the initial state.
 #[derive(Clone, Debug)]
 pub enum PropertyEvaluation {
+    /// Computed probability value at the unique initial state.
     Probability(f64),
+    /// Property kind is parsed but not yet implemented (e.g., reward queries).
     Unsupported(&'static str),
 }
 

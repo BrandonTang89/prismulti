@@ -1,3 +1,5 @@
+//! Heap-pinned Sylvan GC root wrappers for long-lived struct fields.
+
 use std::ptr::NonNull;
 
 use sylvan_sys_prismulti::MTBDD;
@@ -70,6 +72,7 @@ impl Drop for ProtectedSlot {
     }
 }
 
+/// Heap-pinned Sylvan-protected root for a [`super::BddNode`].
 #[derive(Debug)]
 pub struct ProtectedBddSlot {
     slot: ProtectedSlot,
@@ -102,6 +105,7 @@ impl ProtectedBddSlot {
     }
 }
 
+/// Heap-pinned Sylvan-protected root for a [`super::VarSet`].
 #[derive(Debug)]
 pub struct ProtectedVarSetSlot {
     slot: ProtectedSlot,
@@ -140,6 +144,7 @@ impl Default for ProtectedVarSetSlot {
     }
 }
 
+/// Heap-pinned Sylvan-protected root for an [`super::AddNode`].
 #[derive(Debug)]
 pub struct ProtectedAddSlot {
     slot: ProtectedSlot,
@@ -178,6 +183,7 @@ impl Default for ProtectedAddSlot {
     }
 }
 
+/// Heap-pinned Sylvan-protected root for a [`super::BddMap`].
 #[derive(Debug)]
 pub struct ProtectedMapSlot {
     slot: ProtectedSlot,

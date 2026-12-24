@@ -1,3 +1,10 @@
+//! Symbolic forward-BFS reachability analysis for DTMCs and MDPs.
+//!
+//! Computes the reachable current-state BDD starting from each model's unique
+//! initial state and delegates filtering and dead-end self-loop completion to
+//! [`crate::symbolic_dtmc::SymbolicDTMC::set_reachable_and_filter`] or
+//! [`crate::symbolic_mdp::SymbolicMDP::set_reachable_and_filter`].
+
 use tracing::info;
 
 use crate::dd_manager::{BddNode, dd};

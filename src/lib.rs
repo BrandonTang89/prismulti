@@ -2,6 +2,7 @@
 
 //!# Model Checking Details
 #![doc = include_str!("../docs/dtmc_details.md")]
+#![doc = include_str!("../docs/mdp_details.md")]
 #![doc = include_str!("../docs/dd_usage.md")]
 #![doc = include_str!("../docs/dd_restrict.md")]
 

@@ -18,26 +18,36 @@ use sylvan_sys_prismulti::{
     mtbdd::{Sylvan_init_bdd, Sylvan_init_mtbdd},
 };
 
+/// Default sup-norm numerical convergence tolerance (`1e-10`).
 pub const EPS: f64 = 1e-10;
 
+/// Structural statistics for an ADD transition diagram.
 #[derive(Debug, Clone, Copy)]
 pub struct AddStats {
+    /// Number of unique internal + terminal DAG nodes.
     pub node_count: usize,
+    /// Number of distinct terminal leaf values.
     pub terminal_count: usize,
+    /// Number of non-zero minterms over the diagram's variable domain.
     pub minterms: u64,
 }
 
+/// Typed wrapper for a Sylvan boolean decision diagram (BDD) node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BddNode(pub BDD);
 
+/// Typed wrapper for a Sylvan variable-substitution map (`BDDMAP`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BddMap(pub BDDMAP);
 
+/// Typed wrapper for a Sylvan variable cube / set (`BDDSET`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VarSet(pub BDDSET);
 
+/// Decision-diagram variable index type.
 pub type BDDVAR = SYLVAN_BDDVAR;
 
+/// Typed wrapper for a Sylvan algebraic decision diagram / MTBDD node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AddNode(pub MTBDD);
 
@@ -64,6 +74,7 @@ struct SylvanRuntime {
     initialized: bool,
 }
 
+/// Owner of DD variable allocation and the process-wide Sylvan runtime lock.
 pub struct DDManager {
     pub(crate) next_var_index: BDDVAR,
     #[allow(dead_code)]

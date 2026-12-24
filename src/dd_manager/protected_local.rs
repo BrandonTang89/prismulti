@@ -1,3 +1,5 @@
+//! Stack-local Sylvan GC root wrappers (create via `protected_*!` macros).
+
 use std::marker::PhantomPinned;
 
 use sylvan_sys_prismulti::MTBDD;
@@ -80,6 +82,7 @@ impl Drop for ProtectedLocal {
     }
 }
 
+/// Stack-local Sylvan-protected root for a [`super::BddNode`].
 #[derive(Debug)]
 pub struct ProtectedBddLocal {
     local: ProtectedLocal,
@@ -121,6 +124,7 @@ impl ProtectedBddLocal {
     }
 }
 
+/// Stack-local Sylvan-protected root for a [`super::BddMap`].
 #[derive(Debug)]
 pub struct ProtectedMapLocal {
     local: ProtectedLocal,
@@ -162,6 +166,7 @@ impl ProtectedMapLocal {
     }
 }
 
+/// Stack-local Sylvan-protected root for a [`super::VarSet`].
 #[derive(Debug)]
 pub struct ProtectedVarSetLocal {
     local: ProtectedLocal,
@@ -203,6 +208,7 @@ impl ProtectedVarSetLocal {
     }
 }
 
+/// Stack-local Sylvan-protected root for an [`super::AddNode`].
 #[derive(Debug)]
 pub struct ProtectedAddLocal {
     local: ProtectedLocal,

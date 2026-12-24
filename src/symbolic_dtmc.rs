@@ -1,3 +1,8 @@
+//! Symbolic Discrete-Time Markov Chain (DTMC) decision-diagram container.
+//!
+//! Wraps the 2D transition ADD `P(s, s')` and its 0-1 support BDD `P_01(s, s')`,
+//! embedding [`crate::symbolic_state_space::SymbolicStateSpace`] via `Deref`/`DerefMut`.
+
 use std::cell::OnceCell;
 use std::ops::{Deref, DerefMut};
 

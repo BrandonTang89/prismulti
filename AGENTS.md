@@ -4,12 +4,13 @@
 - Always run `cargo fmt` after editing Rust code (and verify with `cargo fmt -- --check`), as `nix flake check` enforces formatting via `prismulti-fmt` (along with `prismulti-clippy` using `cargo clippy --all-targets -- --deny warnings` and `prismulti-tests`).
 - Run all tests with `cargo test -- --nocapture`.
 - All tests run well under 10 seconds, so use that as a timeout, some changes may cause timeouts if they cause deadlocks/livelocks, etc.
-- Run one integration test file with `cargo test --test dtmc_sym_constr_tests -- --nocapture`.
-- Run symbolic checking tests with `cargo test --test dtmc_sym_check_tests -- --nocapture`.
-- Run parser integration tests with `cargo test --test parser_tests -- --nocapture`.
+- Run one integration test file with `cargo test --test dtmc_sym_constr_tests -- --nocapture` (or `mdp_sym_constr_tests`).
+- Run symbolic checking tests with `cargo test --test dtmc_sym_check_tests -- --nocapture` or `cargo test --test mdp_sym_check_tests -- --nocapture`.
+- Run parser/analysis integration tests with `cargo test --test parser_tests -- --nocapture`, `cargo test --test mdp_parser_tests -- --nocapture`, and `cargo test --test mdp_analyze_tests -- --nocapture`.
 - Run one test case with `cargo test --test dtmc_sym_constr_tests dtmc_simple_constr -- --nocapture`.
-- Run the CLI on a model with constants: `cargo run -- --model tests/dtmc/brp.prism --model-type dtmc --const N=1,MAX=2`.
-- Run the CLI with a property file: `cargo run -- --model tests/dtmc/knuth_die.prism --model-type dtmc --prop-file tests/dtmc/knuth_die.prop --props 2,3 --const x=4`.
+- Run the CLI on a DTMC with constants: `cargo run -- --model tests/dtmc/brp.prism --model-type dtmc --const N=1,MAX=2`.
+- Run the CLI on a DTMC with a property file: `cargo run -- --model tests/dtmc/knuth_die.prism --model-type dtmc --prop-file tests/dtmc/knuth_die.prop --props 2,3 --const x=4`.
+- Run the CLI on an MDP with properties and constants: `cargo run -- --model tests/mdp/consensus_coin2.prism --model-type mdp --prop-file tests/mdp/consensus_coin.prop --const K=2,k=30`.
 
 ## Build / Tooling Facts
 - Parser generation is automatic via `build.rs` (`lalrpop::process_root()`), so grammar edits in `src/parser/parser.lalrpop` are picked up by normal Cargo builds.
@@ -20,11 +21,12 @@
 - Toolchain is pinned via `rust-toolchain.toml`.
 
 ## Architecture (what matters when editing)
-- Main flow: `src/main.rs` -> `parser::parse_dtmc` (+ optional `parser::parse_dtmc_props`) -> `analyze::analyze_dtmc` -> `constr_symbolic::build_symbolic_dtmc` -> `reachability::compute_reachable_and_filter` -> `sym_check::evaluate_property_at_initial_state`.
+- DTMC flow: `src/main.rs` -> `parser::parse_dtmc` (+ optional `parser::parse_dtmc_props`) -> `analyze::analyse_dtmc` -> `constr_symbolic::build_symbolic_dtmc` -> `reachability::compute_reachable_and_filter` -> `sym_check::evaluate_property_at_initial_state`.
+- MDP flow: `src/main.rs` -> `parser::parse_mdp` (+ optional `parser::parse_mdp_props`) -> `analyze::analyse_mdp` -> `constr_symbolic::build_symbolic_mdp` -> `reachability::compute_reachable_and_filter_mdp` -> `sym_check::evaluate_mdp_property_at_initial_state`.
 - Sylvan API usage should stay inside `src/dd_manager.rs` (runtime init/config) and `src/dd_manager/dd.rs` (BDD/ADD operations).
-- `SymbolicDTMC` owns the DD manager, variable roots, and cached derived nodes (`src/symbolic_dtmc.rs`).
-- `SymbolicDTMC` now lazily caches and owns derived BDDs via `OnceCell`: initial state, reachable set, filtered 0-1 transitions, and `(curr == next)` identity.
-- Reachability filtering and dead-end self-loop completion are centralized in `SymbolicDTMC::set_reachable_and_filter`.
+- `SymbolicStateSpace` (`src/symbolic_state_space.rs`) owns the shared DD manager, interleaved `(curr, next)` state encoding, and lazily cached state-space BDDs (`init`, `reachable`, `curr_next_identity`) via `OnceCell`; both `SymbolicDTMC` (`src/symbolic_dtmc.rs`) and `SymbolicMDP` (`src/symbolic_mdp.rs`) embed it via `Deref`/`DerefMut`.
+- `SymbolicMDP` additionally allocates top-level nondeterministic choice variables (`A_sel`, `A_local`) above `(curr, next)` and caches 0-1 support `T_01(s, a, s')` and valid state-choice pairs `M(s, a)`.
+- Reachability filtering and dead-end self-loop completion are centralized in `SymbolicDTMC::set_reachable_and_filter` and `SymbolicMDP::set_reachable_and_filter` (which binds dead-end self-loops to canonical `nd_zero(a)`).
 
 ## Sylvan Type Discipline (critical)
 - `BddNode` wraps nodes used with `Sylvan_*` boolean operations.
@@ -34,12 +36,12 @@
   - BDD -> ADD: `bdd_to_add`
 - `add_ite` accepts a `BddNode` condition and uses Sylvan MTBDD ITE (`Sylvan_mtbdd_ite`) directly.
 - Abstraction helpers are explicitly separated by intent: `add_sum_abstract`, `add_or_abstract`, `add_max_abstract`, and `add_min_abstract`.
-- Numerical convergence checks use `add_equal_sup_norm(..., dd::epsilon(&mgr))` (`EPS = 1e-10`).
+- Numerical convergence checks use `add_equal_sup_norm(..., dd::epsilon())` (`EPS = 1e-10`).
 
 ## Test Expectations You Should Not Accidentally Break
-- `tests/dtmc_sym_constr_tests.rs` asserts transition ADD node count, terminal count, minterms, and reachable states for regression models.
-- `tests/parser_tests.rs` covers interspersed `const` declarations, optional constant initializers, renamed-module expansion, and property-file parsing.
-- `tests/dtmc_sym_check_tests.rs` includes regressions for unbounded/next/bounded-until on `knuth_die`, plus `knuth_two_dice`, `brp`, and `leader` property evaluations.
+- `tests/dtmc_sym_constr_tests.rs` and `tests/mdp_sym_constr_tests.rs` assert transition ADD node/terminal/minterm counts, reachable states, valid choices, and stochasticity invariants for regression models.
+- `tests/parser_tests.rs`, `tests/mdp_parser_tests.rs`, and `tests/mdp_analyze_tests.rs` cover interspersed `const` declarations, optional constant initializers, renamed-module expansion (including action renaming), unlabeled commands, and property-file parsing.
+- `tests/dtmc_sym_check_tests.rs` and `tests/mdp_sym_check_tests.rs` include regressions for `Next`, bounded/unbounded `Until`/`Release`/`F`/`G`, end components, and official PRISM Tier 1 & Tier 2 DTMC/MDP benchmarks.
 
 <!-- code-review-graph MCP tools -->
 ## MCP Tools: code-review-graph

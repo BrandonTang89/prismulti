@@ -67,7 +67,7 @@ Source: `src/dd_manager/protected_slot.rs`
   - `ProtectedMapSlot`
 
 Use this for fields that must stay rooted across many operations (for example,
-roots stored in `SymbolicDTMC`).
+roots stored in `SymbolicDTMC`, `SymbolicMDP`, and `SymbolicStateSpace`).
 
 ## Calling convention in this codebase
 

@@ -6,15 +6,17 @@
 ## Current Status
 
 Working today:
-- PRISM DTMC model parsing and symbolic construction
-- symbolic probabilistic checking for:
-  - `P=? [X phi]`
-  - `P=? [phi1 U<=k phi2]`
-  - `P=? [phi1 U phi2]`
+- PRISM DTMC and MDP model parsing, semantic analysis (including renamed modules, constants, and labels), and symbolic construction
+- symbolic probabilistic checking for DTMCs (`P=? [psi]`) and MDPs (`Pmin=? [psi]`, `Pmax=? [psi]`):
+  - `X phi`
+  - `phi1 U<=k phi2` / `phi1 U<k phi2` / `F<=k phi` / `F<k phi`
+  - `phi1 U phi2` / `F phi`
+  - `phi1 R<=k phi2` / `phi1 R<k phi2` / `G<=k phi` / `G<k phi`
+  - `phi1 R phi2` / `G phi`
 
 Not implemented yet:
-- reward model checking (`R=? [...]`)
-- broader PRISM language coverage (MDPs, TSGs, CSGs, etc)
+- reward model checking (`R=? [...]`, `Rmin=? [...]`, `Rmax=? [...]`)
+- broader PRISM model types (CTMCs, TSGs, CSGs, etc.) and language features (e.g., global variables, formulas)
 - api to use with Python for example
 
 ## Differences from Prism
@@ -62,18 +64,18 @@ cargo run -- [options]  # build and run with the rust in the dev shell
 General form:
 
 ```bash
-cargo run -- --model-type dtmc --model <path-to-model.prism> [options]
+cargo run -- --model-type <dtmc|mdp> --model <path-to-model.prism> [options]
 ```
 
 Options:
-- `--model-type dtmc` model type selector (currently only DTMC)
+- `--model-type <dtmc|mdp>` model type selector (`dtmc` or `mdp`)
 - `--model <path>` model file
 - `--const NAME=VALUE,...` constant overrides
 - `--prop-file <path>` property file to load
 - `--props 1,2,3` evaluate only selected property indices (1-based, in file order)
 - `-v, --verbose` enable debug-level logging
 
-#### Example
+#### DTMC Example
 ```bash
 cargo run -- --model-type dtmc --model tests/dtmc/knuth_die.prism --prop-file tests/dtmc/knuth_die.prop --props 2,3 --const x=4
 ```
@@ -81,8 +83,33 @@ cargo run -- --model-type dtmc --model tests/dtmc/knuth_die.prism --prop-file te
 This parses the model and properties, constructs the symbolic DTMC, and checks
 properties 2 and 3 from the property file.
 
+#### MDP Examples
+```bash
+# Single-module MDP with explicit actions and labels
+cargo run -- --model-type mdp --model tests/mdp/robot.prism --prop-file tests/mdp/robot.prop -v
+
+# Multi-module PRISM consensus benchmark with renamed modules and constants
+cargo run -- --model-type mdp --model tests/mdp/consensus_coin2.prism --prop-file tests/mdp/consensus_coin.prop --const K=2,k=30
+```
+
+This parses the MDP model and properties, expands renamed modules and constants,
+constructs the 3D symbolic MDP transition ADD and valid-choice BDD, runs
+reachability and dead-end completion, and evaluates the `Pmin=?`/`Pmax=?`
+properties at the initial state.
+
 ## Testing
-We mostly use rust integration tests on small results. Simply run `cargo test` to run all tests. 
+We use unit tests and Rust integration tests across both DTMCs and MDPs. Run
+everything with:
+
+```bash
+cargo test
+```
+
+Targeted MDP test suites:
+- `cargo test --test mdp_parser_tests` (MDP model and property parsing)
+- `cargo test --test mdp_analyze_tests` (semantic analysis and renamed-module expansion)
+- `cargo test --test mdp_sym_constr_tests` (3D symbolic MDP construction and invariants)
+- `cargo test --test mdp_sym_check_tests` (MDP symbolic model checking)
 
 ## Benchmarks
 We provide both macro-benchmarking and micro-benchmarking infrastructure within `benches/`.
@@ -137,7 +164,7 @@ Open one result in Hotspot:
 hotspot profiling/perf_output/leader6_6_check-<timestamp>.perf
 ```
 
-Unfortunately, due to use of lace by Sylvan, we cannot really see where the epensive ADD operations are being called, but we can at least see which are the expensive ADD operations.
+Unfortunately, due to use of lace by Sylvan, we cannot really see where the expensive ADD operations are being called, but we can at least see which are the expensive ADD operations.
 
 ## Sylvan Tuning
  
@@ -150,8 +177,9 @@ Unfortunately, due to use of lace by Sylvan, we cannot really see where the epen
  - `PRISM_SYLVAN_INITIAL_RATIO`: initial table ratio passed to `sylvan_set_limits`.
 
 ## Docs and Code Conventions
-For deeper DTMC semantics and symbolic checking notes, see
-([docs/dtmc_details.md](docs/dtmc_details.md)).
-
-For internal conventions around DD usage and protection, see
-([docs/dd_usage.md](docs/dd_usage.md)).
+- DTMC semantics and symbolic checking: [docs/dtmc_details.md](docs/dtmc_details.md)
+- MDP semantics, symbolic representation, and checking overview: [docs/mdp_details.md](docs/mdp_details.md)
+- End-to-End MDP technical walkthrough & verification guide (Typst): [docs/mdp_end_to_end.typ](docs/mdp_end_to_end.typ)
+- Symbolic 3D MDP DD construction deep-dive (Typst): [docs/mdp_construction.typ](docs/mdp_construction.typ)
+- Internal DD root-protection conventions: [docs/dd_usage.md](docs/dd_usage.md)
+- Coudert–Madre `(MT)BDD` `restrict` optimizations: [docs/dd_restrict.md](docs/dd_restrict.md)

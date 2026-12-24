@@ -1,3 +1,5 @@
+//! Helper utilities for querying normalized AST nodes.
+
 use crate::ast::{Expr, VarDecl, VarType};
 
 /// Returns the folded integer encoding of a variable's single initial value.

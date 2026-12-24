@@ -1,3 +1,9 @@
+//! LALRPOP-backed parsers for PRISM DTMC/MDP models and property files.
+//!
+//! Entry points:
+//! - [`parse_dtmc`] / [`parse_dtmc_props`] for DTMCs
+//! - [`parse_mdp`] / [`parse_mdp_props`] for MDPs
+
 use anyhow::Result;
 use lalrpop_util::lalrpop_mod;
 

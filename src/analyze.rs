@@ -1,11 +1,18 @@
-//! Semantic analysis and normalization for models.
+//! Semantic analysis and normalization for PRISM DTMC and MDP models.
+//!
+//! Expands renamed modules, resolves and folds constants (incorporating CLI
+//! `--const` overrides), expands `label` definitions into properties, performs
+//! type and domain validation, and produces deterministic [`BasicModelInfo`]
+//! metadata consumed by symbolic construction and model checking.
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
 use anyhow::{Result, anyhow, bail};
 
+/// Normalized structural metadata collected during semantic analysis.
 #[derive(Clone, Debug)]
 pub struct BasicModelInfo {
+    /// Module names in declaration order (including expanded renamed modules).
     pub module_names: Vec<String>,
 
     /// Explicit action labels in deterministic first-appearance order.
@@ -60,9 +67,16 @@ impl BasicModelInfo {
     }
 }
 
+/// Semantic analysis metadata for a DTMC model.
 pub type DTMCModelInfo = BasicModelInfo;
+
+/// Semantic analysis metadata for an MDP model.
 pub type MDPModelInfo = BasicModelInfo;
 
+/// Semantically analyzes and normalizes a parsed DTMC model and its properties in place.
+///
+/// Applies `const_overrides`, expands renamed modules, resolves and folds constants
+/// and labels, validates types and temporal bounds, and returns [`DTMCModelInfo`].
 pub fn analyse_dtmc(
     model: &mut DTMCAst,
     const_overrides: &HashMap<String, String>,
@@ -82,6 +96,11 @@ pub fn analyse_dtmc(
     Ok(info)
 }
 
+/// Semantically analyzes and normalizes a parsed MDP model and its properties in place.
+///
+/// Applies `const_overrides`, expands renamed modules (including explicit action
+/// renames while keeping unlabeled `[]` commands unlabeled), resolves and folds
+/// constants and labels, validates types and temporal bounds, and returns [`MDPModelInfo`].
 pub fn analyse_mdp(
     model: &mut MDPAst,
     const_overrides: &HashMap<String, String>,

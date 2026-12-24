@@ -1,3 +1,10 @@
+//! Symbolic Markov Decision Process (MDP) decision-diagram container.
+//!
+//! Stores the 3D transition ADD `T(s, a, s')`, its 0-1 support BDD `T_01(s, a, s')`,
+//! valid `(state, choice)` BDD `M(s, a) = Exists s'. T_01(s, a, s')`, and top-level
+//! nondeterministic choice variables `(A_sel, A_local)`, embedding
+//! [`crate::symbolic_state_space::SymbolicStateSpace`] via `Deref`/`DerefMut`.
+
 use std::cell::OnceCell;
 use std::ops::{Deref, DerefMut};
 

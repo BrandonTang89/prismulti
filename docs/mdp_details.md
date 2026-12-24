@@ -18,19 +18,21 @@ Unlabeled commands remain unmutated (`labels == []`) in the AST and are tracked 
 
 ### Properties
 We support the following types of properties for MDPs:
-```
+```text
 Pmax=? [psi]                [Maximum probability of satisfying psi]
 Pmin=? [psi]                [Minimum probability of satisfying psi]
 
 psi := X phi                [Next state satisfies phi]
-     | phi_1 U phi_2        [phi_2 is eventually satisfied, 
+     | phi_1 U phi_2        [phi_2 is eventually satisfied,
                              and phi_1 is satisfied until then]
-     | phi_1 U<=k phi_2     [phi_2 is satisfied within the next k steps, 
-                             and phi_1 is satisfied until then]
-     | G phi                [G phi = !F !phi, i.e. phi is always satisfied]
-     | F phi                [F phi = true U phi, i.e. phi is eventually satisfied]
+     | phi_1 U<=k phi_2     [phi_2 is satisfied within the next k steps,
+                             and phi_1 is satisfied until then (also U<k)]
+     | phi_1 R phi_2        [phi_2 holds until phi_1 holds, or forever]
+     | phi_1 R<=k phi_2     [Bounded release over the next k steps (also R<k)]
+     | F phi | F<=k phi     [F phi = true U phi (also F<k)]
+     | G phi | G<=k phi     [G phi = false R phi (also G<k)]
 ```
-where `phi` are expressions over state variables.
+where `phi` are expressions over state variables (and declared `label` references). Strict upper bounds `< k` are desugared during parsing to `<= (k - 1)`. Reward queries (`Rmax=?`, `Rmin=?`) are parsed and reported as unsupported during checking.
 
 ### Symbolic Representation
 We represent an MDP as a 3D MTBDD $T(s, a, s') \in [0, 1]$ stored in [SymbolicMDP](../src/symbolic_mdp.rs), alongside its 0-1 support $T_{01}(s, a, s')$ and valid `(state, choice)` BDD $M(s, a) = \exists s'.\, T_{01}(s, a, s')$.
@@ -51,3 +53,7 @@ Symbolic MDP checking lives in [src/sym_check/mdp.rs](../src/sym_check/mdp.rs) a
   - Precomputation over `bdd_restrict`-minimised $T_{01}$ / $R_{01}$ and $M$: `Prob0E` + `Prob1A` for `Pmin`; `Prob0A` + nested fixpoint `Prob1E` for `Pmax`.
   - Value iteration on $S_? = S_R \setminus (S_{\text{no}} \cup S_{\text{yes}})$ with the same `add_restrict` setup, starting from $I_{S_{\text{yes}}}$ until sup-norm $\le \epsilon$ (exiting immediately with 0 iterations when $S_? = \emptyset$).
 - **Release (`R`, `R<=k`, `G`, `G<=k`):** Reduced to until via max/min duality: $P_{\text{opt}}[\phi_1\; R\; \phi_2] = 1 - P_{\text{opt.flip()}}[\neg\phi_1\; U\; \neg\phi_2]$.
+
+### Detailed Technical Documentation (Typst)
+- [docs/mdp_end_to_end.typ](mdp_end_to_end.typ) covers the full end-to-end MDP pipeline (CLI, parsing, analysis, symbolic construction, reachability, `Prob0`/`Prob1` precomputation, `(MT)BDD` restrict soundness, value iteration, worked traces, and manual verification commands).
+- [docs/mdp_construction.typ](mdp_construction.typ) provides a dedicated mathematical derivation and worked bit-level example for 3D symbolic MDP decision diagram construction.
