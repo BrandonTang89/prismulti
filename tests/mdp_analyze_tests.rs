@@ -215,9 +215,11 @@ module m2 = m1 [ a=b ] endmodule
 "#;
 
     let mut ast = parse_mdp(model).expect("parse failed");
-    let err = analyse_mdp(&mut ast, &HashMap::new()).expect_err("expected missing var rename error");
+    let err =
+        analyse_mdp(&mut ast, &HashMap::new()).expect_err("expected missing var rename error");
     assert!(
-        err.to_string().contains("doesn't rename the local variable"),
+        err.to_string()
+            .contains("doesn't rename the local variable"),
         "unexpected error: {err}"
     );
 }

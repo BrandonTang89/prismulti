@@ -1,6 +1,7 @@
 # AGENTS
 
 ## Fast Start
+- Always run `cargo fmt` after editing Rust code (and verify with `cargo fmt -- --check`), as `nix flake check` enforces formatting via `prismulti-fmt` (along with `prismulti-clippy` using `cargo clippy --all-targets -- --deny warnings` and `prismulti-tests`).
 - Run all tests with `cargo test -- --nocapture`.
 - All tests run well under 10 seconds, so use that as a timeout, some changes may cause timeouts if they cause deadlocks/livelocks, etc.
 - Run one integration test file with `cargo test --test dtmc_sym_constr_tests -- --nocapture`.
