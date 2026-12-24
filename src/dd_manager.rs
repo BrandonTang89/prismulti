@@ -9,7 +9,7 @@ use std::{
     sync::{Mutex, MutexGuard, OnceLock},
 };
 
-use sylvan_sys::{
+use sylvan_sys_prismulti::{
     BDD, BDDMAP, BDDSET, BDDVAR as SYLVAN_BDDVAR, MTBDD,
     bdd::{Sylvan_get_granularity, Sylvan_set_granularity},
     common::{Sylvan_init_package, Sylvan_set_limits},
@@ -46,7 +46,7 @@ impl BddNode {
     #[inline]
     pub fn regular(self) -> Self {
         if self.is_complemented() {
-            Self(unsafe { sylvan_sys::mtbdd::Sylvan_mtbdd_comp(self.0) })
+            Self(unsafe { sylvan_sys_prismulti::mtbdd::Sylvan_mtbdd_comp(self.0) })
         } else {
             self
         }
@@ -55,7 +55,7 @@ impl BddNode {
     /// Returns whether this node is represented as complemented.
     #[inline]
     pub fn is_complemented(self) -> bool {
-        unsafe { sylvan_sys::mtbdd::Sylvan_mtbdd_hascomp(self.0) != 0 }
+        unsafe { sylvan_sys_prismulti::mtbdd::Sylvan_mtbdd_hascomp(self.0) != 0 }
     }
 }
 

@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Write};
 
-use sylvan_sys::bdd::Sylvan_restrict;
-use sylvan_sys::{BDD, MTBDD, SYLVAN_FALSE, SYLVAN_INVALID, SYLVAN_TRUE};
-use sylvan_sys::{
+use sylvan_sys_prismulti::bdd::Sylvan_restrict;
+use sylvan_sys_prismulti::{BDD, MTBDD, SYLVAN_FALSE, SYLVAN_INVALID, SYLVAN_TRUE};
+use sylvan_sys_prismulti::{
     bdd::{
         Sylvan_and, Sylvan_and_exists, Sylvan_compose, Sylvan_equiv, Sylvan_exists, Sylvan_not,
         Sylvan_or, Sylvan_xor,
@@ -358,10 +358,8 @@ pub fn add_zero() -> AddNode {
 
 /// Returns a numeric constant ADD leaf.
 pub fn add_const(value: f64) -> AddNode {
-    AddNode(must_node(
-        unsafe { Sylvan_mtbdd_double(value) },
-        "Sylvan_mtbdd_double",
-    ))
+    let node = run_on_lace_worker(|| unsafe { Sylvan_mtbdd_double(value) });
+    AddNode(must_node(node, "Sylvan_mtbdd_double"))
 }
 
 /// Returns the BDD variable node for `var_index`.
@@ -491,7 +489,7 @@ pub fn add_times(a: AddNode, b: AddNode) -> AddNode {
 pub fn add_divide(a: AddNode, b: AddNode) -> AddNode {
     let op: MTBDD_APPLY_OP = mtbdd_divide_op;
     AddNode(must_node(
-        unsafe { sylvan_sys::mtbdd::Sylvan_mtbdd_apply(a.0, b.0, op) },
+        unsafe { sylvan_sys_prismulti::mtbdd::Sylvan_mtbdd_apply(a.0, b.0, op) },
         "Sylvan_mtbdd_apply(divide)",
     ))
 }
@@ -689,8 +687,9 @@ pub fn num_nodes(node: MTBDD) -> usize {
 
 /// Computes standard statistics for an ADD root.
 pub fn add_stats(root: AddNode, num_vars: u32) -> AddStats {
-    let minterms = unsafe { sylvan_sys::mtbdd::Sylvan_mtbdd_satcount(root.0, num_vars as usize) }
-        .round() as u64;
+    let minterms =
+        unsafe { sylvan_sys_prismulti::mtbdd::Sylvan_mtbdd_satcount(root.0, num_vars as usize) }
+            .round() as u64;
     AddStats {
         node_count: dag_size(root.0),
         terminal_count: num_terminals(root),

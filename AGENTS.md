@@ -14,8 +14,8 @@
 ## Build / Tooling Facts
 - Parser generation is automatic via `build.rs` (`lalrpop::process_root()`), so grammar edits in `src/parser/parser.lalrpop` are picked up by normal Cargo builds.
 - Release profile keeps debug symbols (`[profile.release] debug = true`, `strip = "none"`) for profiling.
-- Default feature `build-sylvan` is enabled and wires to `sylvan-sys/build_sylvan` in `Cargo.toml`.
-- `sylvan-sys` builds and links static `lace`, `sylvan`, and wrapper libraries via CMake/FetchContent when `build-sylvan` is enabled.
+- Default feature `build-sylvan` is enabled and wires to `sylvan-sys-prismulti/build_sylvan` in `Cargo.toml`.
+- `crates/sylvan-sys-prismulti` builds and links static `lace` (`v1.11.1`), `sylvan` (`v1.12.8`), and `wrapper` libraries via CMake/FetchContent when `build-sylvan` is enabled.
 - Runtime tuning is env-driven in `DDManager`: `PRISM_SYLVAN_WORKERS` (default `0`), `PRISM_SYLVAN_MEMORY_CAP` (default `1<<30`), `PRISM_SYLVAN_TABLE_RATIO`, `PRISM_SYLVAN_INITIAL_RATIO`, and `PRISM_SYLVAN_GRANULARITY`.
 - Toolchain is pinned via `rust-toolchain.toml`.
 

@@ -694,7 +694,7 @@ dependencies = [
  "criterion",
  "lalrpop",
  "lalrpop-util 0.21.0",
- "sylvan-sys",
+ "sylvan-sys-prismulti",
  "tracing",
  "tracing-subscriber",
 ]
@@ -895,13 +895,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
-name = "sylvan-sys"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6199a937c971cf380984d78fdb390670bcdc415ea9102df14ea99604bd6c6034"
+name = "sylvan-sys-prismulti"
+version = "0.1.0"
 dependencies = [
  "cmake",
- "libc",
 ]
 
 [[package]]

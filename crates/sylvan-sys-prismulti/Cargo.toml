@@ -1,0 +1,15 @@
+[package]
+name = "sylvan-sys-prismulti"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+links = "sylvan"
+description = "Minimal Sylvan (v1.12.8) and Lace (v1.11.1) FFI bindings for prismulti."
+
+[features]
+default = ["build_sylvan"]
+build_sylvan = []
+
+[build-dependencies]
+cmake = "0.1"

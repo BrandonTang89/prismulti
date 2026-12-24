@@ -18,14 +18,17 @@ categories = ["science", "algorithms", "concurrency"]
 [build-dependencies]
 lalrpop = "0.23.1"
 
+[workspace]
+members = ["crates/sylvan-sys-prismulti"]
+
 [features]
 default = ["build-sylvan"]
-build-sylvan = ["sylvan-sys/build_sylvan"]
+build-sylvan = ["sylvan-sys-prismulti/build_sylvan"]
 
 [dependencies]
 lalrpop-util = { version = "0.21.0", features = ["lexer", "unicode"] }
 clap = { version = "4.6.0", features = ["derive"] }
-sylvan-sys = { version = "1.1.0", default-features = false }
+sylvan-sys-prismulti = { path = "crates/sylvan-sys-prismulti", default-features = false }
 anyhow = "1.0.102"
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"

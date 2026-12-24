@@ -36,6 +36,7 @@ class StressJob:
     iteration: int
     workers: int
     memory_cap: int | None
+    table_ratio: int | None
     initial_ratio: int | None
     test_threads: int
     timeout_secs: int
@@ -74,8 +75,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--workers",
-        default="1,4",
-        help="Comma-separated PRISM_SYLVAN_WORKERS values (default: 1,4).",
+        default="0,1,4",
+        help="Comma-separated PRISM_SYLVAN_WORKERS values (default: 0,1,4).",
     )
     parser.add_argument(
         "--repeats",
@@ -108,10 +109,16 @@ def parse_args() -> argparse.Namespace:
         help="PRISM_SYLVAN_INITIAL_RATIO for the GC-stress scenario (default: 10).",
     )
     parser.add_argument(
+        "--cache-table-ratio",
+        type=int,
+        default=8,
+        help="PRISM_SYLVAN_TABLE_RATIO for the cache-contention scenario (default: 8).",
+    )
+    parser.add_argument(
         "--mode",
-        choices=("both", "default", "gc"),
-        default="both",
-        help="Which scenarios to run: default memory, GC stress, or both (default: both).",
+        choices=("all", "both", "default", "gc", "cache"),
+        default="all",
+        help="Which scenarios to run: all (default+gc+cache), both (default+gc), default, gc, or cache (default: all).",
     )
     parser.add_argument(
         "--timeout",
@@ -178,6 +185,10 @@ def run_job(job: StressJob) -> JobResult:
         env["PRISM_SYLVAN_MEMORY_CAP"] = str(job.memory_cap)
     else:
         env.pop("PRISM_SYLVAN_MEMORY_CAP", None)
+    if job.table_ratio is not None:
+        env["PRISM_SYLVAN_TABLE_RATIO"] = str(job.table_ratio)
+    else:
+        env.pop("PRISM_SYLVAN_TABLE_RATIO", None)
     if job.initial_ratio is not None:
         env["PRISM_SYLVAN_INITIAL_RATIO"] = str(job.initial_ratio)
     else:
@@ -233,11 +244,27 @@ def main() -> int:
     suites = [s.strip() for s in args.suites.split(",") if s.strip()]
     worker_counts = parse_int_list(args.workers)
 
-    scenarios: list[tuple[str, int | None, int | None]] = []
-    if args.mode in ("both", "default"):
-        scenarios.append(("default", None, None))
-    if args.mode in ("both", "gc"):
-        scenarios.append((f"gc({args.gc_memory_cap // (1024 * 1024)}MiB,r={args.gc_initial_ratio})", args.gc_memory_cap, args.gc_initial_ratio))
+    scenarios: list[tuple[str, int | None, int | None, int | None]] = []
+    if args.mode in ("all", "both", "default"):
+        scenarios.append(("default", None, None, None))
+    if args.mode in ("all", "both", "gc"):
+        scenarios.append(
+            (
+                f"gc({args.gc_memory_cap // (1024 * 1024)}MiB,r={args.gc_initial_ratio})",
+                args.gc_memory_cap,
+                None,
+                args.gc_initial_ratio,
+            )
+        )
+    if args.mode in ("all", "cache"):
+        scenarios.append(
+            (
+                f"cache(tr={args.cache_table_ratio},r={args.gc_initial_ratio})",
+                None,
+                args.cache_table_ratio,
+                args.gc_initial_ratio,
+            )
+        )
 
     binaries_by_profile: dict[str, dict[str, Path]] = {}
     for profile in profiles:
@@ -246,7 +273,7 @@ def main() -> int:
 
     jobs: list[StressJob] = []
     for profile in profiles:
-        for scenario_name, mem_cap, init_ratio in scenarios:
+        for scenario_name, mem_cap, table_ratio, init_ratio in scenarios:
             for workers in worker_counts:
                 for iteration in range(1, args.repeats + 1):
                     for suite in suites:
@@ -259,6 +286,7 @@ def main() -> int:
                                 iteration=iteration,
                                 workers=workers,
                                 memory_cap=mem_cap,
+                                table_ratio=table_ratio,
                                 initial_ratio=init_ratio,
                                 test_threads=args.test_threads,
                                 timeout_secs=args.timeout,

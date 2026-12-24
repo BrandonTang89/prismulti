@@ -1,7 +1,7 @@
 use std::ptr::NonNull;
 
-use sylvan_sys::MTBDD;
-use sylvan_sys::mtbdd::{Sylvan_mtbdd_protect, Sylvan_mtbdd_unprotect};
+use sylvan_sys_prismulti::MTBDD;
+use sylvan_sys_prismulti::mtbdd::{Sylvan_mtbdd_protect, Sylvan_mtbdd_unprotect};
 
 use crate::dd_manager::dd;
 

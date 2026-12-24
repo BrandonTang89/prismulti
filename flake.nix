@@ -34,14 +34,14 @@
             laceSrc = pkgs.fetchFromGitHub {
               owner = "trolando";
               repo = "lace";
-              rev = "v1.3.1";
-              hash = "sha256-zd09+URUh2rxNeNcBid/KCTQ0wgRWWGq7qQ3m1AhcCo=";
+              rev = "v1.11.1";
+              hash = "sha256-KfMGbWLRaXFpz/DhaDFXBjMM+apTfiT57UBoIZVPREs=";
             };
             sylvanSrc = pkgs.fetchFromGitHub {
               owner = "trolando";
               repo = "sylvan";
-              rev = "v1.7.1";
-              hash = "sha256-mca0j++dt/ehLRwikmz5EUaZ6XMA8F3k4RkknR+naM8=";
+              rev = "v1.12.8";
+              hash = "sha256-jXVqp0SONd7rPB3yraKEs/DqQSmQ7KKLjjd3HycRxSs=";
             };
             sylvanFetchContentToolchain = pkgs.writeText "sylvan-fetchcontent-toolchain.cmake" ''
               set(FETCHCONTENT_SOURCE_DIR_LACE "${laceSrc}" CACHE PATH "")
@@ -57,6 +57,8 @@
                   in
                   (pkgs.lib.hasInfix "/docs/" path)
                   || (pkgs.lib.hasInfix "/tests/dtmc/" path)
+                  || (pkgs.lib.hasInfix "/tests/mdp/" path)
+                  || (pkgs.lib.hasInfix "/crates/sylvan-sys-prismulti/wrapper" path)
                   || (pkgs.lib.hasSuffix ".md" baseName)
                   || (pkgs.lib.hasSuffix ".prism" baseName)
                   || (pkgs.lib.hasSuffix ".prop" baseName)
@@ -75,7 +77,6 @@
                 pkgs.git
                 pkgs.pkg-config
               ];
-              buildInputs = [ pkgs.gmp ];
               CMAKE_TOOLCHAIN_FILE = sylvanFetchContentToolchain;
             };
 
@@ -129,7 +130,6 @@
             args.pkgs.pkg-config
             args.pkgs.gnuplot
             args.pkgs.cmake
-            args.pkgs.gmp
             args.pkgs.hyperfine
           ]
           ++ args.pkgs.lib.optionals args.pkgs.stdenv.isLinux [
