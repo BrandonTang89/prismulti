@@ -73,6 +73,8 @@ Options:
 - `--const NAME=VALUE,...` constant overrides
 - `--prop-file <path>` property file to load
 - `--props 1,2,3` evaluate only selected property indices (1-based, in file order)
+- `--no-restrict` disable Coudert–Madre `(MT)BDD` `restrict` optimizations inside hot loops
+- `--verify` enable post-solve Bellman residual and partition invariant checks in release builds (always on in debug builds)
 - `-v, --verbose` enable debug-level logging
 
 #### DTMC Example
@@ -98,18 +100,19 @@ reachability and dead-end completion, and evaluates the `Pmin=?`/`Pmax=?`
 properties at the initial state.
 
 ## Testing
-We use unit tests and Rust integration tests across both DTMCs and MDPs. Run
-everything with:
+We use unit tests, Rust integration tests, runtime Bellman/partition invariant checks (enabled by default in debug builds), `restrict` on-vs-off equivalence tests, and Sylvan GC/concurrency stress tests across both DTMCs and MDPs. Run everything with:
 
 ```bash
 cargo test
 ```
 
-Targeted MDP test suites:
-- `cargo test --test mdp_parser_tests` (MDP model and property parsing)
-- `cargo test --test mdp_analyze_tests` (semantic analysis and renamed-module expansion)
-- `cargo test --test mdp_sym_constr_tests` (3D symbolic MDP construction and invariants)
-- `cargo test --test mdp_sym_check_tests` (MDP symbolic model checking)
+Targeted suites include:
+- `cargo test --test dtmc_sym_constr_tests` / `cargo test --test mdp_sym_constr_tests` (symbolic construction and invariants)
+- `cargo test --test dtmc_sym_check_tests` / `cargo test --test mdp_sym_check_tests` (symbolic model checking regressions)
+- `cargo test --test sym_check_invariants` (full-ADD `restrict` on-vs-off equivalence, `[0, 1]` bounds, and `Pmin <= Pmax`)
+- `cargo test --test parser_tests` / `cargo test --test mdp_parser_tests` / `cargo test --test mdp_analyze_tests` (parsing and semantic analysis)
+
+See [docs/testing.md](docs/testing.md) for full details on all test suites, `CheckConfig`, Bellman residual checks, `restrict` equivalence testing, and `tests/stress_concurrency.py`.
 
 ## Benchmarks
 We provide both macro-benchmarking and micro-benchmarking infrastructure within `benches/`.
@@ -183,3 +186,4 @@ Unfortunately, due to use of lace by Sylvan, we cannot really see where the expe
 - Symbolic 3D MDP DD construction deep-dive (Typst): [docs/mdp_construction.typ](docs/mdp_construction.typ)
 - Internal DD root-protection conventions: [docs/dd_usage.md](docs/dd_usage.md)
 - Coudert–Madre `(MT)BDD` `restrict` optimizations: [docs/dd_restrict.md](docs/dd_restrict.md)
+- Testing, `CheckConfig`, Bellman residual checks, and GC stress testing: [docs/testing.md](docs/testing.md)

@@ -16,8 +16,8 @@ use crate::ast::{Expr, MDPProperty, PathFormula};
 use crate::dd_manager::dd;
 use crate::dd_manager::{AddNode, BddNode, VarSet};
 use crate::sym_check::{
-    PropertyEvaluation, evaluate_add_in_initial_state, negate_expr, parse_non_negative_bound,
-    state_formula_to_bdd,
+    CheckConfig, INVARIANT_TOLERANCE_MULTIPLIER, PropertyEvaluation, evaluate_add_in_initial_state,
+    negate_expr, parse_non_negative_bound, state_formula_to_bdd,
 };
 use crate::symbolic_mdp::SymbolicMDP;
 use crate::{protected_add, protected_bdd};
@@ -123,6 +123,7 @@ fn build_restricted_question_matrix(
     s_yes: BddNode,
     s_question: BddNode,
     m_question: BddNode,
+    config: CheckConfig,
 ) -> AddNode {
     debug_assert_ne!(s_question, dd::bdd_zero());
     debug_assert_ne!(m_question, dd::bdd_zero());
@@ -133,13 +134,15 @@ fn build_restricted_question_matrix(
         dd::add_times(s_question_add.get(), mdp.transitions())
     );
 
-    protected_bdd!(active_states, dd::bdd_or(s_yes, s_question));
-    protected_bdd!(
-        active_next,
-        dd::bdd_swap_variables(active_states.get(), mdp.state.curr_to_next_map())
-    );
-    t_question.replace(dd::add_restrict(t_question.get(), active_next.get()));
-    t_question.replace(dd::add_restrict(t_question.get(), m_question));
+    if config.use_restrict {
+        protected_bdd!(active_states, dd::bdd_or(s_yes, s_question));
+        protected_bdd!(
+            active_next,
+            dd::bdd_swap_variables(active_states.get(), mdp.state.curr_to_next_map())
+        );
+        t_question.replace(dd::add_restrict(t_question.get(), active_next.get()));
+        t_question.replace(dd::add_restrict(t_question.get(), m_question));
+    }
 
     t_question.get()
 }
@@ -151,6 +154,7 @@ fn check_bounded_until_probability_add(
     phi2: &Expr,
     k: u32,
     dir: OptDir,
+    config: CheckConfig,
 ) -> AddNode {
     info!(
         "Checking MDP {} bounded until with bound k={}",
@@ -181,7 +185,13 @@ fn check_bounded_until_probability_add(
     );
     protected_add!(
         t_question,
-        build_restricted_question_matrix(mdp, phi2_bdd.get(), s_question.get(), m_question.get())
+        build_restricted_question_matrix(
+            mdp,
+            phi2_bdd.get(),
+            s_question.get(),
+            m_question.get(),
+            config,
+        )
     );
 
     protected_add!(res_add, s_yes_add.get());
@@ -219,7 +229,7 @@ fn check_bounded_until_probability_add(
 
 /// `Prob0A`: states where the probability of `phi1 U phi2` is 0 under ALL adversaries
 /// (`S_no` for `Pmax`).
-fn prob0_a(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode) -> BddNode {
+fn prob0_a(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode, config: CheckConfig) -> BddNode {
     protected_bdd!(not_phi2, dd::bdd_not(phi2));
     protected_bdd!(s_curr_care, dd::bdd_and(phi1, not_phi2.get()));
     if s_curr_care.get() == dd::bdd_zero() {
@@ -234,13 +244,15 @@ fn prob0_a(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode) -> BddNode {
 
     // Restrict R_01: `sol` is always a subset of `phi1 | phi2` (no next fix-up needed),
     // and `step` masks by `s_curr_care` (fixing up the current-state restrict).
-    protected_bdd!(phi1_or_phi2, dd::bdd_or(phi1, phi2));
-    protected_bdd!(
-        s_next_care,
-        dd::bdd_swap_variables(phi1_or_phi2.get(), mdp.state.curr_to_next_map())
-    );
-    r_01.replace(dd::bdd_restrict(r_01.get(), s_next_care.get()));
-    r_01.replace(dd::bdd_restrict(r_01.get(), s_curr_care.get()));
+    if config.use_restrict {
+        protected_bdd!(phi1_or_phi2, dd::bdd_or(phi1, phi2));
+        protected_bdd!(
+            s_next_care,
+            dd::bdd_swap_variables(phi1_or_phi2.get(), mdp.state.curr_to_next_map())
+        );
+        r_01.replace(dd::bdd_restrict(r_01.get(), s_next_care.get()));
+        r_01.replace(dd::bdd_restrict(r_01.get(), s_curr_care.get()));
+    }
 
     protected_bdd!(sol, phi2);
     protected_bdd!(sol_next);
@@ -278,7 +290,7 @@ fn prob0_a(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode) -> BddNode {
 
 /// `Prob0E`: states where there EXISTS an adversary with probability 0 of `phi1 U phi2`
 /// (`S_no` for `Pmin`).
-fn prob0_e(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode) -> BddNode {
+fn prob0_e(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode, config: CheckConfig) -> BddNode {
     protected_bdd!(not_phi2, dd::bdd_not(phi2));
     protected_bdd!(s_curr_care, dd::bdd_and(phi1, not_phi2.get()));
     if s_curr_care.get() == dd::bdd_zero() {
@@ -290,24 +302,22 @@ fn prob0_e(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode) -> BddNode {
     // - `sol` is always a subset of `phi1 | phi2`, so `s_next_care` needs no fix-up.
     // - `has_bad` only inspects `good_choices` where `m_restricted(s, a)` holds, and
     //   `step = s_curr_care & !has_bad` masks out `s not in s_curr_care`.
-    protected_bdd!(phi1_or_phi2, dd::bdd_or(phi1, phi2));
-    protected_bdd!(
-        s_next_care,
-        dd::bdd_swap_variables(phi1_or_phi2.get(), mdp.state.curr_to_next_map())
-    );
-    protected_bdd!(
-        m_care,
-        dd::bdd_and(s_curr_care.get(), mdp.get_valid_choices())
-    );
-    protected_bdd!(
-        m_restricted,
-        dd::bdd_restrict(mdp.get_valid_choices(), s_curr_care.get())
-    );
-    protected_bdd!(
-        t01_restricted,
-        dd::bdd_restrict(mdp.get_transitions_01(), s_next_care.get())
-    );
-    t01_restricted.replace(dd::bdd_restrict(t01_restricted.get(), m_care.get()));
+    protected_bdd!(m_restricted, mdp.get_valid_choices());
+    protected_bdd!(t01_restricted, mdp.get_transitions_01());
+    if config.use_restrict {
+        protected_bdd!(phi1_or_phi2, dd::bdd_or(phi1, phi2));
+        protected_bdd!(
+            s_next_care,
+            dd::bdd_swap_variables(phi1_or_phi2.get(), mdp.state.curr_to_next_map())
+        );
+        protected_bdd!(
+            m_care,
+            dd::bdd_and(s_curr_care.get(), mdp.get_valid_choices())
+        );
+        m_restricted.replace(dd::bdd_restrict(m_restricted.get(), s_curr_care.get()));
+        t01_restricted.replace(dd::bdd_restrict(t01_restricted.get(), s_next_care.get()));
+        t01_restricted.replace(dd::bdd_restrict(t01_restricted.get(), m_care.get()));
+    }
 
     protected_bdd!(sol, phi2);
     protected_bdd!(sol_next);
@@ -359,7 +369,13 @@ fn prob0_e(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode) -> BddNode {
 
 /// `Prob1A`: states where probability of `phi1 U phi2` is 1 under ALL adversaries
 /// (`S_yes` for `Pmin`), given `s_no = prob0_e(phi1, phi2)`.
-fn prob1_a(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode, s_no: BddNode) -> BddNode {
+fn prob1_a(
+    mdp: &SymbolicMDP,
+    phi1: BddNode,
+    phi2: BddNode,
+    s_no: BddNode,
+    config: CheckConfig,
+) -> BddNode {
     if s_no == dd::bdd_zero() {
         return mdp.get_reachable_bdd();
     }
@@ -381,13 +397,15 @@ fn prob1_a(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode, s_no: BddNode) -> Bd
     );
 
     // `sol` is always a subset of `s_no | s_curr_care`, and `step` masks by `s_curr_care`.
-    protected_bdd!(sol_domain, dd::bdd_or(s_no, s_curr_care.get()));
-    protected_bdd!(
-        s_next_care,
-        dd::bdd_swap_variables(sol_domain.get(), mdp.state.curr_to_next_map())
-    );
-    r_01.replace(dd::bdd_restrict(r_01.get(), s_next_care.get()));
-    r_01.replace(dd::bdd_restrict(r_01.get(), s_curr_care.get()));
+    if config.use_restrict {
+        protected_bdd!(sol_domain, dd::bdd_or(s_no, s_curr_care.get()));
+        protected_bdd!(
+            s_next_care,
+            dd::bdd_swap_variables(sol_domain.get(), mdp.state.curr_to_next_map())
+        );
+        r_01.replace(dd::bdd_restrict(r_01.get(), s_next_care.get()));
+        r_01.replace(dd::bdd_restrict(r_01.get(), s_curr_care.get()));
+    }
 
     protected_bdd!(sol, s_no);
     protected_bdd!(sol_next);
@@ -425,7 +443,13 @@ fn prob1_a(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode, s_no: BddNode) -> Bd
 
 /// `Prob1E`: states where there EXISTS an adversary with probability 1 of `phi1 U phi2`
 /// (`S_yes` for `Pmax`), computed via Parker's nested fixpoint given `s_no = prob0_a(phi1, phi2)`.
-fn prob1_e(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode, s_no: BddNode) -> BddNode {
+fn prob1_e(
+    mdp: &SymbolicMDP,
+    phi1: BddNode,
+    phi2: BddNode,
+    s_no: BddNode,
+    config: CheckConfig,
+) -> BddNode {
     let reachable = mdp.get_reachable_bdd();
     protected_bdd!(not_s_no, dd::bdd_not(s_no));
     protected_bdd!(u, dd::bdd_and(reachable, not_s_no.get()));
@@ -442,23 +466,21 @@ fn prob1_e(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode, s_no: BddNode) -> Bd
     //   `trans_01` on `reachable_next` is exact.
     // - Every outer iteration only queries states in `active_curr <= outer_curr_care`
     //   and choices in `m_outer_care = outer_curr_care & valid_choices`.
-    protected_bdd!(
-        reachable_next,
-        dd::bdd_swap_variables(reachable, mdp.state.curr_to_next_map())
-    );
-    protected_bdd!(
-        m_outer_care,
-        dd::bdd_and(outer_curr_care.get(), mdp.get_valid_choices())
-    );
-    protected_bdd!(
-        m_outer,
-        dd::bdd_restrict(mdp.get_valid_choices(), outer_curr_care.get())
-    );
-    protected_bdd!(
-        t01_outer,
-        dd::bdd_restrict(mdp.get_transitions_01(), reachable_next.get())
-    );
-    t01_outer.replace(dd::bdd_restrict(t01_outer.get(), m_outer_care.get()));
+    protected_bdd!(m_outer, mdp.get_valid_choices());
+    protected_bdd!(t01_outer, mdp.get_transitions_01());
+    if config.use_restrict {
+        protected_bdd!(
+            reachable_next,
+            dd::bdd_swap_variables(reachable, mdp.state.curr_to_next_map())
+        );
+        protected_bdd!(
+            m_outer_care,
+            dd::bdd_and(outer_curr_care.get(), mdp.get_valid_choices())
+        );
+        m_outer.replace(dd::bdd_restrict(m_outer.get(), outer_curr_care.get()));
+        t01_outer.replace(dd::bdd_restrict(t01_outer.get(), reachable_next.get()));
+        t01_outer.replace(dd::bdd_restrict(t01_outer.get(), m_outer_care.get()));
+    }
 
     protected_bdd!(not_u);
     protected_bdd!(not_u_reachable);
@@ -511,13 +533,15 @@ fn prob1_e(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode, s_no: BddNode) -> Bd
             safe_trans_01.get(),
             mdp.nd_var_set(),
         ));
-        v_domain.replace(dd::bdd_or(phi2, active_curr.get()));
-        v_next_care.replace(dd::bdd_swap_variables(
-            v_domain.get(),
-            mdp.state.curr_to_next_map(),
-        ));
-        safe_r_01.replace(dd::bdd_restrict(safe_r_01.get(), v_next_care.get()));
-        safe_r_01.replace(dd::bdd_restrict(safe_r_01.get(), active_curr.get()));
+        if config.use_restrict {
+            v_domain.replace(dd::bdd_or(phi2, active_curr.get()));
+            v_next_care.replace(dd::bdd_swap_variables(
+                v_domain.get(),
+                mdp.state.curr_to_next_map(),
+            ));
+            safe_r_01.replace(dd::bdd_restrict(safe_r_01.get(), v_next_care.get()));
+            safe_r_01.replace(dd::bdd_restrict(safe_r_01.get(), active_curr.get()));
+        }
 
         // Inner least fixpoint: states in `u` that can reach `phi2` using only safe choices.
         v.replace(phi2);
@@ -556,12 +580,98 @@ fn prob1_e(mdp: &SymbolicMDP, phi1: BddNode, phi2: BddNode, s_no: BddNode) -> Bd
     u.get()
 }
 
+/// Verifies partition, boundary, and unrestricted Bellman residual invariants
+/// for a computed MDP unbounded-until solution ADD.
+fn verify_unbounded_until_solution(
+    mdp: &SymbolicMDP,
+    s_no: BddNode,
+    s_yes: BddNode,
+    s_question: BddNode,
+    dir: OptDir,
+    sol: AddNode,
+) {
+    let reachable = mdp.get_reachable_bdd();
+    let tol = INVARIANT_TOLERANCE_MULTIPLIER * dd::epsilon();
+
+    // 1. Partition invariants: S_no, S_yes, S_? are pairwise disjoint and cover Reachable.
+    protected_bdd!(no_and_yes, dd::bdd_and(s_no, s_yes));
+    assert_eq!(
+        no_and_yes.get(),
+        dd::bdd_zero(),
+        "MDP {} S_no and S_yes must be disjoint",
+        dir.label()
+    );
+    protected_bdd!(no_or_yes, dd::bdd_or(s_no, s_yes));
+    protected_bdd!(known_and_q, dd::bdd_and(no_or_yes.get(), s_question));
+    assert_eq!(
+        known_and_q.get(),
+        dd::bdd_zero(),
+        "MDP {} S_? must be disjoint from S_no | S_yes",
+        dir.label()
+    );
+    protected_bdd!(all_parts, dd::bdd_or(no_or_yes.get(), s_question));
+    assert_eq!(
+        all_parts.get(),
+        reachable,
+        "MDP {} S_no | S_yes | S_? must equal reachable states",
+        dir.label()
+    );
+
+    // 2. Boundary invariants: sol == 0 on S_no and sol == 1 on S_yes.
+    protected_add!(zero, dd::add_const(0.0));
+    protected_add!(sol_no, dd::add_mask(sol, s_no));
+    assert!(
+        dd::add_equal_sup_norm(sol_no.get(), zero.get(), tol),
+        "MDP {} unbounded-until solution must be 0.0 on S_no (tol={tol})",
+        dir.label()
+    );
+    protected_add!(expected_yes, dd::bdd_to_add(s_yes));
+    protected_add!(sol_yes, dd::add_mask(sol, s_yes));
+    assert!(
+        dd::add_equal_sup_norm(sol_yes.get(), expected_yes.get(), tol),
+        "MDP {} unbounded-until solution must be 1.0 on S_yes (tol={tol})",
+        dir.label()
+    );
+
+    // 3. Unrestricted Bellman residual on S_?:
+    //    sol(s) == opt_{a in A(s)} sum_{s'} P(s, a, s') * sol(s') for every s in S_?.
+    if s_question != dd::bdd_zero() {
+        protected_bdd!(m_question, dd::bdd_and(s_question, mdp.get_valid_choices()));
+        protected_add!(
+            sol_next,
+            dd::add_compose_with_map(sol, mdp.state.curr_to_next_map())
+        );
+        protected_add!(
+            vals,
+            dd::add_matrix_multiply(mdp.transitions(), sol_next.get(), mdp.state.next_var_set())
+        );
+        protected_add!(
+            rhs_q,
+            resolve_nd_choice(
+                vals.get(),
+                m_question.get(),
+                s_question,
+                mdp.nd_var_set(),
+                mdp.nd_variable_count(),
+                dir,
+            )
+        );
+        protected_add!(sol_q, dd::add_mask(sol, s_question));
+        assert!(
+            dd::add_equal_sup_norm(sol_q.get(), rhs_q.get(), tol),
+            "MDP {} unbounded-until Bellman residual exceeded tolerance {tol} on S_?",
+            dir.label()
+        );
+    }
+}
+
 /// Runs symbolic MDP value iteration on `s_question` starting from `I_{s_yes}`.
 fn solve_value_iteration(
     mdp: &SymbolicMDP,
     s_yes: BddNode,
     s_question: BddNode,
     dir: OptDir,
+    config: CheckConfig,
 ) -> AddNode {
     protected_add!(s_yes_add, dd::bdd_to_add(s_yes));
     if s_question == dd::bdd_zero() {
@@ -575,7 +685,7 @@ fn solve_value_iteration(
     protected_bdd!(m_question, dd::bdd_and(s_question, mdp.get_valid_choices()));
     protected_add!(
         t_question,
-        build_restricted_question_matrix(mdp, s_yes, s_question, m_question.get())
+        build_restricted_question_matrix(mdp, s_yes, s_question, m_question.get(), config)
     );
 
     protected_add!(sol, s_yes_add.get());
@@ -628,6 +738,7 @@ fn check_unbounded_until_probability_add(
     phi1: &Expr,
     phi2: &Expr,
     dir: OptDir,
+    config: CheckConfig,
 ) -> AddNode {
     info!("Checking MDP {} unbounded until", dir.label());
     protected_bdd!(
@@ -643,12 +754,24 @@ fn check_unbounded_until_probability_add(
     protected_bdd!(s_yes);
     match dir {
         OptDir::Min => {
-            s_no.replace(prob0_e(mdp, phi1_bdd.get(), phi2_bdd.get()));
-            s_yes.replace(prob1_a(mdp, phi1_bdd.get(), phi2_bdd.get(), s_no.get()));
+            s_no.replace(prob0_e(mdp, phi1_bdd.get(), phi2_bdd.get(), config));
+            s_yes.replace(prob1_a(
+                mdp,
+                phi1_bdd.get(),
+                phi2_bdd.get(),
+                s_no.get(),
+                config,
+            ));
         }
         OptDir::Max => {
-            s_no.replace(prob0_a(mdp, phi1_bdd.get(), phi2_bdd.get()));
-            s_yes.replace(prob1_e(mdp, phi1_bdd.get(), phi2_bdd.get(), s_no.get()));
+            s_no.replace(prob0_a(mdp, phi1_bdd.get(), phi2_bdd.get(), config));
+            s_yes.replace(prob1_e(
+                mdp,
+                phi1_bdd.get(),
+                phi2_bdd.get(),
+                s_no.get(),
+                config,
+            ));
         }
     }
 
@@ -659,7 +782,21 @@ fn check_unbounded_until_probability_add(
         dd::bdd_and(mdp.get_reachable_bdd(), not_no_or_yes.get())
     );
 
-    solve_value_iteration(mdp, s_yes.get(), s_question.get(), dir)
+    protected_add!(
+        sol,
+        solve_value_iteration(mdp, s_yes.get(), s_question.get(), dir, config)
+    );
+    if config.check_invariants {
+        verify_unbounded_until_solution(
+            mdp,
+            s_no.get(),
+            s_yes.get(),
+            s_question.get(),
+            dir,
+            sol.get(),
+        );
+    }
+    sol.get()
 }
 
 /// Computes the probability ADD for `Popt=? [phi1 R<=k phi2]` via `1 - P_{opt.flip()} [!phi1 U<=k !phi2]`.
@@ -669,6 +806,7 @@ fn check_bounded_release_probability_add(
     phi2: &Expr,
     k: u32,
     dir: OptDir,
+    config: CheckConfig,
 ) -> AddNode {
     info!(
         "Checking MDP {} bounded release with bound k={}",
@@ -680,7 +818,7 @@ fn check_bounded_release_probability_add(
 
     protected_add!(
         dual,
-        check_bounded_until_probability_add(mdp, &not_phi1, &not_phi2, k, dir.flip())
+        check_bounded_until_probability_add(mdp, &not_phi1, &not_phi2, k, dir.flip(), config)
     );
     protected_add!(one, dd::add_const(1.0));
     dd::add_minus(one.get(), dual.get())
@@ -692,6 +830,7 @@ fn check_unbounded_release_probability_add(
     phi1: &Expr,
     phi2: &Expr,
     dir: OptDir,
+    config: CheckConfig,
 ) -> AddNode {
     info!("Checking MDP {} unbounded release", dir.label());
     let not_phi1 = negate_expr(phi1);
@@ -699,39 +838,33 @@ fn check_unbounded_release_probability_add(
 
     protected_add!(
         dual,
-        check_unbounded_until_probability_add(mdp, &not_phi1, &not_phi2, dir.flip())
+        check_unbounded_until_probability_add(mdp, &not_phi1, &not_phi2, dir.flip(), config)
     );
     protected_add!(one, dd::add_const(1.0));
     dd::add_minus(one.get(), dual.get())
 }
 
-/// Evaluates one MDP property at the single initial state.
-pub fn evaluate_mdp_property_at_initial_state(
+/// Computes the probability ADD over current states for one MDP property using `config`.
+///
+/// Returns `Ok(None)` for unsupported property kinds (e.g., reward queries).
+/// Callers must root the returned `AddNode` across subsequent Sylvan calls (e.g., `protected_add!`).
+pub fn evaluate_mdp_property_add_with_config(
     mdp: &mut SymbolicMDP,
     property: &MDPProperty,
-) -> Result<PropertyEvaluation> {
+    config: CheckConfig,
+) -> Result<Option<AddNode>> {
     let (dir, path) = match property {
         MDPProperty::MaxProbQuery(path) => (OptDir::Max, path),
         MDPProperty::MinProbQuery(path) => (OptDir::Min, path),
         MDPProperty::MaxRewardQuery(_) | MDPProperty::MinRewardQuery(_) => {
-            return Ok(PropertyEvaluation::Unsupported(
-                "Reward properties are not supported yet",
-            ));
+            return Ok(None);
         }
     };
 
-    let init = mdp.get_init_bdd();
     match path {
         PathFormula::Next(phi) => {
             info!("Checking MDP next property: {}", property);
-            protected_add!(probability_add, check_next_probability_add(mdp, phi, dir));
-            let value = evaluate_add_in_initial_state(&mdp.state, init, probability_add.get());
-            debug!(
-                "Computed {} [X phi] at initial state: {}",
-                dir.label(),
-                value
-            );
-            Ok(PropertyEvaluation::Probability(value))
+            Ok(Some(check_next_probability_add(mdp, phi, dir)))
         }
         PathFormula::Until {
             lhs,
@@ -740,17 +873,9 @@ pub fn evaluate_mdp_property_at_initial_state(
         } => {
             let k = parse_non_negative_bound(k_expr, "Bounded-until")?;
             info!("Checking MDP bounded-until property: {}", property);
-            protected_add!(
-                probability_add,
-                check_bounded_until_probability_add(mdp, lhs, rhs, k, dir)
-            );
-            let value = evaluate_add_in_initial_state(&mdp.state, init, probability_add.get());
-            debug!(
-                "Computed {} [phi1 U<=k phi2] at initial state: {}",
-                dir.label(),
-                value
-            );
-            Ok(PropertyEvaluation::Probability(value))
+            Ok(Some(check_bounded_until_probability_add(
+                mdp, lhs, rhs, k, dir, config,
+            )))
         }
         PathFormula::Until {
             lhs,
@@ -758,17 +883,9 @@ pub fn evaluate_mdp_property_at_initial_state(
             bound: None,
         } => {
             info!("Checking MDP unbounded-until property: {}", property);
-            protected_add!(
-                probability_add,
-                check_unbounded_until_probability_add(mdp, lhs, rhs, dir)
-            );
-            let value = evaluate_add_in_initial_state(&mdp.state, init, probability_add.get());
-            debug!(
-                "Computed {} [phi1 U phi2] at initial state: {}",
-                dir.label(),
-                value
-            );
-            Ok(PropertyEvaluation::Probability(value))
+            Ok(Some(check_unbounded_until_probability_add(
+                mdp, lhs, rhs, dir, config,
+            )))
         }
         PathFormula::Release {
             lhs,
@@ -777,17 +894,9 @@ pub fn evaluate_mdp_property_at_initial_state(
         } => {
             let k = parse_non_negative_bound(k_expr, "Bounded-release")?;
             info!("Checking MDP bounded-release property: {}", property);
-            protected_add!(
-                probability_add,
-                check_bounded_release_probability_add(mdp, lhs, rhs, k, dir)
-            );
-            let value = evaluate_add_in_initial_state(&mdp.state, init, probability_add.get());
-            debug!(
-                "Computed {} [phi1 R<=k phi2] at initial state: {}",
-                dir.label(),
-                value
-            );
-            Ok(PropertyEvaluation::Probability(value))
+            Ok(Some(check_bounded_release_probability_add(
+                mdp, lhs, rhs, k, dir, config,
+            )))
         }
         PathFormula::Release {
             lhs,
@@ -795,17 +904,153 @@ pub fn evaluate_mdp_property_at_initial_state(
             bound: None,
         } => {
             info!("Checking MDP unbounded-release property: {}", property);
-            protected_add!(
-                probability_add,
-                check_unbounded_release_probability_add(mdp, lhs, rhs, dir)
-            );
+            Ok(Some(check_unbounded_release_probability_add(
+                mdp, lhs, rhs, dir, config,
+            )))
+        }
+    }
+}
+
+/// Evaluates one MDP property at the single initial state using `config`.
+pub fn evaluate_mdp_property_at_initial_state_with_config(
+    mdp: &mut SymbolicMDP,
+    property: &MDPProperty,
+    config: CheckConfig,
+) -> Result<PropertyEvaluation> {
+    let init = mdp.get_init_bdd();
+    match evaluate_mdp_property_add_with_config(mdp, property, config)? {
+        Some(probability_add_raw) => {
+            protected_add!(probability_add, probability_add_raw);
             let value = evaluate_add_in_initial_state(&mdp.state, init, probability_add.get());
-            debug!(
-                "Computed {} [phi1 R phi2] at initial state: {}",
-                dir.label(),
-                value
-            );
+            debug!("Computed {} at initial state: {}", property, value);
             Ok(PropertyEvaluation::Probability(value))
+        }
+        None => Ok(PropertyEvaluation::Unsupported(
+            "Reward properties are not supported yet",
+        )),
+    }
+}
+
+/// Evaluates one MDP property at the single initial state.
+pub fn evaluate_mdp_property_at_initial_state(
+    mdp: &mut SymbolicMDP,
+    property: &MDPProperty,
+) -> Result<PropertyEvaluation> {
+    evaluate_mdp_property_at_initial_state_with_config(mdp, property, CheckConfig::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::analyze::analyse_mdp;
+    use crate::constr_symbolic::build_symbolic_mdp;
+    use crate::parser::{parse_mdp, parse_mdp_props};
+
+    #[test]
+    fn mdp_precomputations_restrict_equivalence() {
+        let model_str =
+            std::fs::read_to_string("tests/mdp/pctl_until.prism").expect("read pctl_until.prism");
+        let prop_str =
+            std::fs::read_to_string("tests/mdp/pctl_until.prop").expect("read pctl_until.prop");
+
+        let mut ast = parse_mdp(&model_str).expect("parse MDP");
+        let (mut prop_consts, mut props) = parse_mdp_props(&prop_str).expect("parse MDP props");
+        ast.constants.append(&mut prop_consts);
+        ast.properties.append(&mut props);
+        let info = analyse_mdp(&mut ast, &HashMap::new()).expect("analyse MDP");
+        let mut mdp = build_symbolic_mdp(ast, info);
+
+        let on = CheckConfig {
+            use_restrict: true,
+            check_invariants: true,
+        };
+        let off = CheckConfig {
+            use_restrict: false,
+            check_invariants: true,
+        };
+
+        let properties = mdp.ast.properties.clone();
+        for prop in &properties {
+            let path = match prop {
+                MDPProperty::MaxProbQuery(p) | MDPProperty::MinProbQuery(p) => p,
+                _ => continue,
+            };
+            let (phi1, phi2) = match path {
+                PathFormula::Until {
+                    lhs,
+                    rhs,
+                    bound: None,
+                } => (lhs.as_ref().clone(), rhs.as_ref().clone()),
+                PathFormula::Release {
+                    lhs,
+                    rhs,
+                    bound: None,
+                } => (negate_expr(lhs), negate_expr(rhs)),
+                _ => continue,
+            };
+
+            protected_bdd!(
+                phi1_bdd,
+                state_formula_to_bdd(&mut mdp.state, &mdp.info, &phi1)
+            );
+            protected_bdd!(
+                phi2_bdd,
+                state_formula_to_bdd(&mut mdp.state, &mdp.info, &phi2)
+            );
+
+            // Check Prob0A / Prob1E (Pmax)
+            protected_bdd!(s_no_a_on, prob0_a(&mdp, phi1_bdd.get(), phi2_bdd.get(), on));
+            protected_bdd!(
+                s_no_a_off,
+                prob0_a(&mdp, phi1_bdd.get(), phi2_bdd.get(), off)
+            );
+            assert_eq!(
+                s_no_a_on.get(),
+                s_no_a_off.get(),
+                "prob0_a BDD mismatch for {prop}"
+            );
+
+            protected_bdd!(
+                s_yes_e_on,
+                prob1_e(&mdp, phi1_bdd.get(), phi2_bdd.get(), s_no_a_on.get(), on)
+            );
+            protected_bdd!(
+                s_yes_e_off,
+                prob1_e(&mdp, phi1_bdd.get(), phi2_bdd.get(), s_no_a_off.get(), off)
+            );
+            assert_eq!(
+                s_yes_e_on.get(),
+                s_yes_e_off.get(),
+                "prob1_e BDD mismatch for {prop}"
+            );
+
+            // Check Prob0E / Prob1A (Pmin)
+            protected_bdd!(s_no_e_on, prob0_e(&mdp, phi1_bdd.get(), phi2_bdd.get(), on));
+            protected_bdd!(
+                s_no_e_off,
+                prob0_e(&mdp, phi1_bdd.get(), phi2_bdd.get(), off)
+            );
+            assert_eq!(
+                s_no_e_on.get(),
+                s_no_e_off.get(),
+                "prob0_e BDD mismatch for {prop}"
+            );
+
+            protected_bdd!(
+                s_yes_a_on,
+                prob1_a(&mdp, phi1_bdd.get(), phi2_bdd.get(), s_no_e_on.get(), on)
+            );
+            protected_bdd!(
+                s_yes_a_off,
+                prob1_a(&mdp, phi1_bdd.get(), phi2_bdd.get(), s_no_e_off.get(), off)
+            );
+            assert_eq!(
+                s_yes_a_on.get(),
+                s_yes_a_off.get(),
+                "prob1_a BDD mismatch for {prop}"
+            );
         }
     }
 }

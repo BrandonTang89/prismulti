@@ -5,7 +5,8 @@ use prismulti::analyze::{analyse_dtmc, analyse_mdp};
 use prismulti::ast::Expr;
 use prismulti::parser::{parse_dtmc, parse_dtmc_props, parse_mdp, parse_mdp_props};
 use prismulti::sym_check::{
-    PropertyEvaluation, evaluate_mdp_property_at_initial_state, evaluate_property_at_initial_state,
+    CheckConfig, PropertyEvaluation, evaluate_mdp_property_at_initial_state_with_config,
+    evaluate_property_at_initial_state_with_config,
 };
 use tracing::Level;
 use tracing::{debug, info};
@@ -47,6 +48,14 @@ struct Args {
 
     #[arg(long)]
     props: Option<String>,
+
+    /// Disable Coudert-Madre (MT)BDD restrict optimizations inside hot loops.
+    #[arg(long)]
+    no_restrict: bool,
+
+    /// Verify post-solve Bellman residuals and partition invariants (always on in debug builds).
+    #[arg(long)]
+    verify: bool,
 }
 
 fn parse_const_arg(input: &str) -> anyhow::Result<HashMap<String, String>> {
@@ -195,6 +204,11 @@ fn main() {
         None
     };
 
+    let check_config = CheckConfig {
+        use_restrict: !args.no_restrict,
+        check_invariants: args.verify || cfg!(debug_assertions),
+    };
+
     match args.model_type {
         ModelType::Dtmc => {
             let mut ast = match parse_dtmc(&model_str) {
@@ -256,7 +270,11 @@ fn main() {
                 let prop_number = prop_idx + 1;
                 let property = symbolic_dtmc.ast.properties[prop_idx].clone();
                 info!("Checking property #{}: {}", prop_number, property);
-                match evaluate_property_at_initial_state(&mut symbolic_dtmc, &property) {
+                match evaluate_property_at_initial_state_with_config(
+                    &mut symbolic_dtmc,
+                    &property,
+                    check_config,
+                ) {
                     Ok(PropertyEvaluation::Probability(value)) => {
                         println!("  {}. {} = {}", prop_number, property, value);
                     }
@@ -330,7 +348,11 @@ fn main() {
                 let prop_number = prop_idx + 1;
                 let property = symbolic_mdp.ast.properties[prop_idx].clone();
                 info!("Checking property #{}: {}", prop_number, property);
-                match evaluate_mdp_property_at_initial_state(&mut symbolic_mdp, &property) {
+                match evaluate_mdp_property_at_initial_state_with_config(
+                    &mut symbolic_mdp,
+                    &property,
+                    check_config,
+                ) {
                     Ok(PropertyEvaluation::Probability(value)) => {
                         println!("  {}. {} = {}", prop_number, property, value);
                     }

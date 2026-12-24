@@ -45,3 +45,13 @@ loop {
 
 
 Since we only need to do the restriction once at the start of the loop and can reuse the restricted matrix `A_restricted`, it is often the case that the reduction in size from the restriction will more than make up for the cost of the restriction and the fix-up, especially if the loop iterates many times.
+
+## Verification & Testing
+
+Because `restrict` introduces arbitrary don't-care values outside the care set, its soundness in `src/sym_check/` is checked via `CheckConfig::use_restrict` (and the `--no-restrict` CLI flag):
+
+- Unit tests in `src/sym_check/dtmc.rs` and `src/sym_check/mdp.rs` assert exact BDD equality (`==`) of `prob0`/`prob1` and `prob0_a`/`prob0_e`/`prob1_a`/`prob1_e` with `use_restrict: true` vs. `false`.
+- [`tests/sym_check_invariants.rs`](../tests/sym_check_invariants.rs) compares full reachable-state probability ADDs with `use_restrict: true` vs. `false` across DTMC and MDP models.
+- Post-solve Bellman residual checks (enabled by default in debug builds or via `--verify`) re-evaluate one step against the **unrestricted** `transitions()` matrix to catch any care-set or fix-up mismatch.
+
+See [docs/testing.md](testing.md) for full details.

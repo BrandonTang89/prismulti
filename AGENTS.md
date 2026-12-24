@@ -5,7 +5,7 @@
 - Run all tests with `cargo test -- --nocapture`.
 - All tests run well under 10 seconds, so use that as a timeout, some changes may cause timeouts if they cause deadlocks/livelocks, etc.
 - Run one integration test file with `cargo test --test dtmc_sym_constr_tests -- --nocapture` (or `mdp_sym_constr_tests`).
-- Run symbolic checking tests with `cargo test --test dtmc_sym_check_tests -- --nocapture` or `cargo test --test mdp_sym_check_tests -- --nocapture`.
+- Run symbolic checking tests with `cargo test --test dtmc_sym_check_tests -- --nocapture`, `cargo test --test mdp_sym_check_tests -- --nocapture`, or `cargo test --test sym_check_invariants -- --nocapture`.
 - Run parser/analysis integration tests with `cargo test --test parser_tests -- --nocapture`, `cargo test --test mdp_parser_tests -- --nocapture`, and `cargo test --test mdp_analyze_tests -- --nocapture`.
 - Run one test case with `cargo test --test dtmc_sym_constr_tests dtmc_simple_constr -- --nocapture`.
 - Run the CLI on a DTMC with constants: `cargo run -- --model tests/dtmc/brp.prism --model-type dtmc --const N=1,MAX=2`.
@@ -21,8 +21,8 @@
 - Toolchain is pinned via `rust-toolchain.toml`.
 
 ## Architecture (what matters when editing)
-- DTMC flow: `src/main.rs` -> `parser::parse_dtmc` (+ optional `parser::parse_dtmc_props`) -> `analyze::analyse_dtmc` -> `constr_symbolic::build_symbolic_dtmc` -> `reachability::compute_reachable_and_filter` -> `sym_check::evaluate_property_at_initial_state`.
-- MDP flow: `src/main.rs` -> `parser::parse_mdp` (+ optional `parser::parse_mdp_props`) -> `analyze::analyse_mdp` -> `constr_symbolic::build_symbolic_mdp` -> `reachability::compute_reachable_and_filter_mdp` -> `sym_check::evaluate_mdp_property_at_initial_state`.
+- DTMC flow: `src/main.rs` -> `parser::parse_dtmc` (+ optional `parser::parse_dtmc_props`) -> `analyze::analyse_dtmc` -> `constr_symbolic::build_symbolic_dtmc` -> `reachability::compute_reachable_and_filter` -> `sym_check::evaluate_property_at_initial_state` (or `*_with_config` using `CheckConfig`).
+- MDP flow: `src/main.rs` -> `parser::parse_mdp` (+ optional `parser::parse_mdp_props`) -> `analyze::analyse_mdp` -> `constr_symbolic::build_symbolic_mdp` -> `reachability::compute_reachable_and_filter_mdp` -> `sym_check::evaluate_mdp_property_at_initial_state` (or `*_with_config` using `CheckConfig`).
 - Sylvan API usage should stay inside `src/dd_manager.rs` (runtime init/config) and `src/dd_manager/dd.rs` (BDD/ADD operations).
 - `SymbolicStateSpace` (`src/symbolic_state_space.rs`) owns the shared DD manager, interleaved `(curr, next)` state encoding, and lazily cached state-space BDDs (`init`, `reachable`, `curr_next_identity`) via `OnceCell`; both `SymbolicDTMC` (`src/symbolic_dtmc.rs`) and `SymbolicMDP` (`src/symbolic_mdp.rs`) embed it via `Deref`/`DerefMut`.
 - `SymbolicMDP` additionally allocates top-level nondeterministic choice variables (`A_sel`, `A_local`) above `(curr, next)` and caches 0-1 support `T_01(s, a, s')` and valid state-choice pairs `M(s, a)`.
@@ -41,7 +41,8 @@
 ## Test Expectations You Should Not Accidentally Break
 - `tests/dtmc_sym_constr_tests.rs` and `tests/mdp_sym_constr_tests.rs` assert transition ADD node/terminal/minterm counts, reachable states, valid choices, and stochasticity invariants for regression models.
 - `tests/parser_tests.rs`, `tests/mdp_parser_tests.rs`, and `tests/mdp_analyze_tests.rs` cover interspersed `const` declarations, optional constant initializers, renamed-module expansion (including action renaming), unlabeled commands, and property-file parsing.
-- `tests/dtmc_sym_check_tests.rs` and `tests/mdp_sym_check_tests.rs` include regressions for `Next`, bounded/unbounded `Until`/`Release`/`F`/`G`, end components, and official PRISM Tier 1 & Tier 2 DTMC/MDP benchmarks.
+- `tests/dtmc_sym_check_tests.rs` and `tests/mdp_sym_check_tests.rs` include regressions for `Next`, bounded/unbounded `Until`/`Release`/`F`/`G`, end components, and official PRISM Tier 1 & Tier 2 DTMC/MDP benchmarks; in debug builds, `CheckConfig::default()` automatically enforces post-solve partition, boundary, and unrestricted Bellman residual invariants.
+- `tests/sym_check_invariants.rs` (plus unit tests in `src/sym_check/dtmc.rs` and `src/sym_check/mdp.rs`) verifies `use_restrict: true` vs. `false` equivalence on precomputation BDDs and full reachable-state probability ADDs, `[0, 1]` bounds, and `Pmin <= Pmax` across all reachable states (see `docs/testing.md`).
 
 <!-- code-review-graph MCP tools -->
 ## MCP Tools: code-review-graph

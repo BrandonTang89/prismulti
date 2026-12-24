@@ -13,8 +13,14 @@
 pub mod dtmc;
 pub mod mdp;
 
-pub use dtmc::evaluate_property_at_initial_state;
-pub use mdp::evaluate_mdp_property_at_initial_state;
+pub use dtmc::{
+    evaluate_property_add_with_config, evaluate_property_at_initial_state,
+    evaluate_property_at_initial_state_with_config,
+};
+pub use mdp::{
+    evaluate_mdp_property_add_with_config, evaluate_mdp_property_at_initial_state,
+    evaluate_mdp_property_at_initial_state_with_config,
+};
 
 use anyhow::{Result, bail};
 use tracing::trace;
@@ -25,6 +31,28 @@ use crate::constr_symbolic::translate_expr_in_state;
 use crate::dd_manager::{AddNode, BddNode, dd};
 use crate::symbolic_state_space::SymbolicStateSpace;
 use crate::{protected_add, protected_bdd};
+
+/// Multiplier applied to `dd::epsilon()` for post-solve invariant checks to absorb
+/// floating-point rounding on top of the solver's sup-norm convergence bound.
+pub(crate) const INVARIANT_TOLERANCE_MULTIPLIER: f64 = 10.0;
+
+/// Runtime configuration for symbolic model checking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckConfig {
+    /// Apply Coudert-Madre `(MT)BDD` `restrict` optimizations inside hot loops.
+    pub use_restrict: bool,
+    /// Verify post-solve Bellman residuals and state-partition invariants.
+    pub check_invariants: bool,
+}
+
+impl Default for CheckConfig {
+    fn default() -> Self {
+        Self {
+            use_restrict: true,
+            check_invariants: cfg!(debug_assertions),
+        }
+    }
+}
 
 /// Outcome of evaluating a parsed model-checking property at the initial state.
 #[derive(Clone, Debug)]
