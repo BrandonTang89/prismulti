@@ -282,10 +282,10 @@ impl std::fmt::Display for PathFormula {
                 }
             }
             PathFormula::Release { lhs, rhs, bound } => {
-                if matches!(rhs.as_ref(), Expr::BoolLit(false)) && bound.is_none() {
-                    write!(f, "G {}", lhs)
-                } else if matches!(rhs.as_ref(), Expr::BoolLit(false)) {
-                    write!(f, "G<={} {}", bound.as_ref().expect("bounded case"), lhs)
+                if matches!(lhs.as_ref(), Expr::BoolLit(false)) && bound.is_none() {
+                    write!(f, "G {}", rhs)
+                } else if matches!(lhs.as_ref(), Expr::BoolLit(false)) {
+                    write!(f, "G<={} {}", bound.as_ref().expect("bounded case"), rhs)
                 } else if let Some(k) = bound {
                     write!(f, "{} R<={} {}", lhs, k, rhs)
                 } else {

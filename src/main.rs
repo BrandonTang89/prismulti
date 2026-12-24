@@ -4,7 +4,9 @@ use clap::{Parser, ValueEnum};
 use prismulti::analyze::{analyse_dtmc, analyse_mdp};
 use prismulti::ast::Expr;
 use prismulti::parser::{parse_dtmc, parse_dtmc_props, parse_mdp, parse_mdp_props};
-use prismulti::sym_check::{PropertyEvaluation, evaluate_property_at_initial_state};
+use prismulti::sym_check::{
+    PropertyEvaluation, evaluate_mdp_property_at_initial_state, evaluate_property_at_initial_state,
+};
 use tracing::Level;
 use tracing::{debug, info};
 use tracing_subscriber::FmtSubscriber;
@@ -310,9 +312,37 @@ fn main() {
                 return;
             }
 
-            info!(
-                "Symbolic MDP construction complete; MDP property checking is not implemented yet"
-            );
+            let selected = match &args.props {
+                Some(indices) => {
+                    match parse_prop_indices_arg(indices, symbolic_mdp.ast.properties.len()) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("Failed to parse --props: {e}");
+                            return;
+                        }
+                    }
+                }
+                None => (0..symbolic_mdp.ast.properties.len()).collect(),
+            };
+
+            println!("Checking {} selected properties", selected.len());
+            for &prop_idx in &selected {
+                let prop_number = prop_idx + 1;
+                let property = symbolic_mdp.ast.properties[prop_idx].clone();
+                info!("Checking property #{}: {}", prop_number, property);
+                match evaluate_mdp_property_at_initial_state(&mut symbolic_mdp, &property) {
+                    Ok(PropertyEvaluation::Probability(value)) => {
+                        println!("  {}. {} = {}", prop_number, property, value);
+                    }
+                    Ok(PropertyEvaluation::Unsupported(reason)) => {
+                        println!("  {}. {} = unsupported ({})", prop_number, property, reason);
+                    }
+                    Err(e) => {
+                        eprintln!("  {}. {} = error: {}", prop_number, property, e);
+                    }
+                }
+                debug!("Finished property #{}", prop_number);
+            }
         }
     }
 }

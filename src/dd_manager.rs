@@ -284,4 +284,23 @@ mod tests {
         protected_bdd!(res, dd::bdd_exists_abstract(f.get(), empty.get()));
         assert_eq!(res.get(), f.get());
     }
+
+    #[test]
+    fn add_max_and_min_abstract_with_empty_var_set_are_identity() {
+        let mut mgr = DDManager::new();
+        let x0 = mgr.new_var();
+        protected_bdd!(cond, dd::bdd_var(&mgr, x0));
+        protected_add!(then_branch, dd::add_const(0.2));
+        protected_add!(else_branch, dd::add_const(0.7));
+        protected_add!(
+            f,
+            dd::add_ite(cond.get(), then_branch.get(), else_branch.get())
+        );
+
+        crate::protected_var_set!(empty, dd::var_set_empty());
+        protected_add!(max_res, dd::add_max_abstract(f.get(), empty.get()));
+        protected_add!(min_res, dd::add_min_abstract(f.get(), empty.get()));
+        assert_eq!(max_res.get(), f.get());
+        assert_eq!(min_res.get(), f.get());
+    }
 }

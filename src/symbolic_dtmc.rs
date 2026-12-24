@@ -13,9 +13,6 @@ use crate::{protected_add, protected_bdd};
 
 /// Symbolic DTMC representation used by construction and analysis passes.
 pub struct SymbolicDTMC {
-    /// Shared DD manager, state-variable encoding, and cached state-space BDDs.
-    pub state: SymbolicStateSpace,
-
     /// Owned model AST.
     pub ast: DTMCAst,
 
@@ -28,6 +25,12 @@ pub struct SymbolicDTMC {
     // == Values derived after construction ==
     /// 0-1 BDD support of filtered transitions.
     transitions_01: OnceCell<ProtectedBddSlot>,
+
+    /// Shared DD manager, state-variable encoding, and cached state-space BDDs.
+    ///
+    /// IMPORTANT: Must remain the LAST field so `transitions` and `transitions_01`
+    /// unprotect before `state.mgr` releases `sylvan_api_mutex`.
+    pub state: SymbolicStateSpace,
 }
 
 impl Deref for SymbolicDTMC {
@@ -47,12 +50,15 @@ impl DerefMut for SymbolicDTMC {
 impl SymbolicDTMC {
     /// Create an empty symbolic DTMC and allocate base roots.
     pub fn new(ast: DTMCAst, info: DTMCModelInfo) -> Self {
+        // Construct `state` first so `DDManager` acquires `sylvan_api_mutex`
+        // before creating any `Protected*Slot` roots.
+        let state = SymbolicStateSpace::new();
         Self {
-            state: SymbolicStateSpace::new(),
             ast,
             info,
             transitions: ProtectedAddSlot::default(),
             transitions_01: OnceCell::new(),
+            state,
         }
     }
 

@@ -14,9 +14,6 @@ use crate::{protected_add, protected_bdd};
 /// Symbolic MDP representation storing the 3D transition relation `T(s, a, s')`,
 /// its 0-1 support `T_01(s, a, s')`, and valid `(state, choice)` pairs `M(s, a)`.
 pub struct SymbolicMDP {
-    /// Shared DD manager, state-variable encoding, and cached state-space BDDs.
-    pub state: SymbolicStateSpace,
-
     /// Owned model AST.
     pub ast: MDPAst,
 
@@ -41,6 +38,12 @@ pub struct SymbolicMDP {
 
     /// Valid `(state, choice)` BDD `M(s, a) = Exists s'. T_01(s, a, s')`.
     valid_choices: OnceCell<ProtectedBddSlot>,
+
+    /// Shared DD manager, state-variable encoding, and cached state-space BDDs.
+    ///
+    /// IMPORTANT: Must remain the LAST field so all `Protected*Slot` roots on
+    /// `SymbolicMDP` unprotect before `state.mgr` releases `sylvan_api_mutex`.
+    pub state: SymbolicStateSpace,
 }
 
 impl Deref for SymbolicMDP {
@@ -60,8 +63,10 @@ impl DerefMut for SymbolicMDP {
 impl SymbolicMDP {
     /// Create an empty symbolic MDP and allocate base roots.
     pub fn new(ast: MDPAst, info: MDPModelInfo) -> Self {
+        // Construct `state` first so `DDManager` acquires `sylvan_api_mutex`
+        // before creating any `Protected*Slot` roots.
+        let state = SymbolicStateSpace::new();
         Self {
-            state: SymbolicStateSpace::new(),
             ast,
             info,
             nd_sel_var_indices: Vec::new(),
@@ -71,6 +76,7 @@ impl SymbolicMDP {
             transitions: ProtectedAddSlot::default(),
             transitions_01: OnceCell::new(),
             valid_choices: OnceCell::new(),
+            state,
         }
     }
 

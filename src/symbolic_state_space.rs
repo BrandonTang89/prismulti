@@ -16,9 +16,6 @@ use crate::protected_bdd;
 /// Embedded by both [`crate::symbolic_dtmc::SymbolicDTMC`] and
 /// [`crate::symbolic_mdp::SymbolicMDP`].
 pub struct SymbolicStateSpace {
-    /// Decision diagram manager with reference-tracking wrappers.
-    pub mgr: DDManager,
-
     /// Variable name -> current-state DD bit indices (LSB..MSB).
     pub curr_name_to_indices: HashMap<String, Vec<BDDVAR>>,
     /// Variable name -> next-state DD bit indices (LSB..MSB).
@@ -46,13 +43,21 @@ pub struct SymbolicStateSpace {
 
     /// Reachable states over current-state variables as a 0-1 BDD.
     reachable: OnceCell<ProtectedBddSlot>,
+
+    /// Decision diagram manager holding `sylvan_api_mutex`.
+    ///
+    /// IMPORTANT: Must remain the LAST field so all `Protected*Slot` roots
+    /// call `Sylvan_mtbdd_unprotect` before `DDManager` releases the mutex.
+    pub mgr: DDManager,
 }
 
 impl SymbolicStateSpace {
     /// Create an empty symbolic state space with a fresh DD manager.
     pub fn new() -> Self {
+        // Initialize DDManager first so Sylvan runtime & API mutex are acquired
+        // before creating any default `Protected*Slot` roots.
+        let mgr = DDManager::new();
         Self {
-            mgr: DDManager::new(),
             curr_name_to_indices: HashMap::new(),
             next_name_to_indices: HashMap::new(),
             dd_var_names: HashMap::new(),
@@ -64,6 +69,7 @@ impl SymbolicStateSpace {
             init: OnceCell::new(),
             curr_next_identity: OnceCell::new(),
             reachable: OnceCell::new(),
+            mgr,
         }
     }
 

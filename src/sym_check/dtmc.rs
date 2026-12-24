@@ -1,65 +1,39 @@
 //! Symbolic probabilistic model checking for supported DTMC path properties.
-//!
-//! Currently supported:
-//! - `P=? [X phi]`
-//! - `P=? [phi1 U<=k phi2]`
-//! - `P=? [phi1 U phi2]`
-//!
-//! This module computes an ADD that maps each current state to its probability,
-//! then evaluates that ADD in the (single) initial state.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use tracing::{debug, info, trace};
 
-use crate::ast::{DTMCProperty, Expr, PathFormula, UnOp};
-use crate::constr_symbolic::translate_expr;
+use crate::ast::{DTMCProperty, Expr, PathFormula};
 use crate::dd_manager::dd;
 use crate::dd_manager::{AddNode, BddNode};
-use crate::protected_add;
-use crate::protected_bdd;
+use crate::sym_check::{
+    PropertyEvaluation, evaluate_add_in_initial_state, negate_expr, parse_non_negative_bound,
+    state_formula_to_bdd,
+};
 use crate::symbolic_dtmc::SymbolicDTMC;
-
-#[derive(Clone, Debug)]
-pub enum PropertyEvaluation {
-    Probability(f64),
-    Unsupported(&'static str),
-}
-
-/// Converts a boolean state formula into a current-state BDD.
-fn state_formula_to_bdd(dtmc: &mut SymbolicDTMC, expr: &Expr) -> BddNode {
-    trace!("Translating state formula to BDD: {}", expr);
-    protected_add!(expr_add, translate_expr(expr, dtmc));
-    protected_bdd!(expr_bdd, dd::add_to_bdd(expr_add.get()));
-    dd::bdd_and(expr_bdd.get(), dtmc.get_reachable_bdd())
-}
-
-/// Evaluates an ADD of state values at the initial state by traversing the DD.\
-fn evaluate_add_in_initial_state(dtmc: &mut SymbolicDTMC, values: AddNode) -> f64 {
-    let init = dtmc.get_init_bdd();
-    let inputs = dd::extract_leftmost_path_from_bdd(&dtmc.mgr, init)
-        .expect("initial-state BDD must be satisfiable");
-
-    dd::add_eval_value(&dtmc.mgr, values, &inputs)
-}
+use crate::{protected_add, protected_bdd};
 
 /// Computes the probability ADD for `P=? [X phi]`.
 fn check_next_probability_add(dtmc: &mut SymbolicDTMC, phi: &Expr) -> AddNode {
-    protected_bdd!(phi_bdd, state_formula_to_bdd(dtmc, phi));
+    protected_bdd!(
+        phi_bdd,
+        state_formula_to_bdd(&mut dtmc.state, &dtmc.info, phi)
+    );
     protected_add!(phi_add, dd::bdd_to_add(phi_bdd.get()));
 
     protected_add!(
         phi_next,
-        dd::add_compose_with_map(phi_add.get(), dtmc.curr_to_next_map.get())
+        dd::add_compose_with_map(phi_add.get(), dtmc.state.curr_to_next_map.get())
     );
 
     dd::add_matrix_multiply(
         dtmc.transitions.get(),
         phi_next.get(),
-        dtmc.next_var_set.get(),
+        dtmc.state.next_var_set.get(),
     )
 }
 
-/// Computes the probability ADD for `P=? [phi1 U<=k phi2]`.\
+/// Computes the probability ADD for `P=? [phi1 U<=k phi2]`.
 fn check_bounded_until_probability_add(
     dtmc: &mut SymbolicDTMC,
     phi1: &Expr,
@@ -68,19 +42,14 @@ fn check_bounded_until_probability_add(
 ) -> AddNode {
     info!("Checking bounded until with bound k={}", k);
 
-    protected_add!(
-        not_reachable_add,
-        dd::bdd_to_add(dd::bdd_not(dtmc.get_reachable_bdd()))
+    protected_bdd!(
+        phi1_bdd,
+        state_formula_to_bdd(&mut dtmc.state, &dtmc.info, phi1)
     );
-
-    protected_bdd!(phi1_bdd, state_formula_to_bdd(dtmc, phi1));
-    protected_bdd!(phi2_bdd, state_formula_to_bdd(dtmc, phi2));
-
-    protected_add!(
-        tmp,
-        dd::add_times(dd::bdd_to_add(phi2_bdd.get()), not_reachable_add.get())
+    protected_bdd!(
+        phi2_bdd,
+        state_formula_to_bdd(&mut dtmc.state, &dtmc.info, phi2)
     );
-    println!("{:?}", dd::terminal_values(tmp.get()));
 
     protected_add!(s_yes_add, dd::bdd_to_add(phi2_bdd.get()));
 
@@ -92,6 +61,10 @@ fn check_bounded_until_probability_add(
 
     let reachable = dtmc.get_reachable_bdd();
     protected_bdd!(s_question, dd::bdd_and(reachable, phi1_and_not_phi2.get()));
+    if k == 0 || s_question.get() == dd::bdd_zero() {
+        return s_yes_add.get();
+    }
+
     protected_add!(s_question_add, dd::bdd_to_add(s_question.get()));
 
     protected_add!(
@@ -103,31 +76,30 @@ fn check_bounded_until_probability_add(
     protected_add!(renamed);
     protected_add!(stepped);
 
-    // Restrict to minimise t_question size
-    // Next Variable Restrict - Don't need to fix up
+    // Restrict to minimise t_question size (see docs/dd_restrict.md):
+    // - `res` is 0 outside `phi2 | s_question`, so restricting on `active_next` needs no fix-up.
+    // - Restricting on `s_question` is fixed up via `add_mask(stepped, s_question)` below.
+    protected_bdd!(active_states, dd::bdd_or(phi2_bdd.get(), s_question.get()));
     protected_bdd!(
-        reachable_next,
-        dd::bdd_swap_variables(dtmc.get_reachable_bdd(), dtmc.curr_to_next_map.get())
+        active_next,
+        dd::bdd_swap_variables(active_states.get(), dtmc.state.curr_to_next_map.get())
     );
-    t_question.replace(dd::add_restrict(t_question.get(), reachable_next.get()));
-
-    // Curr Variable Restrict
-    t_question.replace(dd::add_restrict(t_question.get(), dtmc.get_reachable_bdd()));
+    t_question.replace(dd::add_restrict(t_question.get(), active_next.get()));
+    t_question.replace(dd::add_restrict(t_question.get(), s_question.get()));
 
     for i in 1..=k {
         trace!("Bounded-until iteration {}/{}", i, k);
         renamed.replace(dd::add_compose_with_map(
             res_add.get(),
-            dtmc.curr_to_next_map.get(),
+            dtmc.state.curr_to_next_map.get(),
         ));
 
         stepped.replace(dd::add_matrix_multiply(
             t_question.get(),
             renamed.get(),
-            dtmc.next_var_set.get(),
+            dtmc.state.next_var_set.get(),
         ));
-        // fix up current variable mask
-        stepped.replace(dd::add_mask(stepped.get(), dtmc.get_reachable_bdd()));
+        stepped.replace(dd::add_mask(stepped.get(), s_question.get()));
 
         res_add.set(dd::add_plus(stepped.get(), s_yes_add.get()));
     }
@@ -143,10 +115,13 @@ fn solve_jacobi(dtmc: &mut SymbolicDTMC, a: AddNode, b: AddNode, init: AddNode) 
     protected_add!(ones, dd::add_const(1.0));
     protected_add!(
         d,
-        dd::add_matrix_multiply(a_diag.get(), ones.get(), dtmc.next_var_set.get())
+        dd::add_matrix_multiply(a_diag.get(), ones.get(), dtmc.state.next_var_set.get())
     );
 
-    protected_add!(d, dd::add_max_abstract(d.get(), dtmc.next_var_set.get()));
+    protected_add!(
+        d,
+        dd::add_max_abstract(d.get(), dtmc.state.next_var_set.get())
+    );
 
     protected_add!(neg_one, dd::add_const(-1.0));
     protected_add!(a_neg, dd::add_times(a, neg_one.get()));
@@ -166,33 +141,31 @@ fn solve_jacobi(dtmc: &mut SymbolicDTMC, a: AddNode, b: AddNode, init: AddNode) 
     protected_add!(matmul);
     protected_add!(sol_prime);
 
-    // Restrict to minimise a_prime size
-    // Next Variable Restrict - Don't need to fix up
+    let reachable = dtmc.get_reachable_bdd();
+
+    // Restrict to minimise a_prime size.
     protected_bdd!(
         reachable_next,
-        dd::bdd_swap_variables(dtmc.get_reachable_bdd(), dtmc.curr_to_next_map.get())
+        dd::bdd_swap_variables(reachable, dtmc.state.curr_to_next_map.get())
     );
     a_prime.replace(dd::add_restrict(a_prime.get(), reachable_next.get()));
-
-    // Curr Variable Restrict
-    a_prime.replace(dd::add_restrict(a_prime.get(), dtmc.get_reachable_bdd()));
+    a_prime.replace(dd::add_restrict(a_prime.get(), reachable));
 
     let mut iterations = 0usize;
     loop {
         iterations += 1;
         sol_next.replace(dd::add_compose_with_map(
             sol.get(),
-            dtmc.curr_to_next_map.get(),
+            dtmc.state.curr_to_next_map.get(),
         ));
 
         matmul.replace(dd::add_matrix_multiply(
             a_prime.get(),
             sol_next.get(),
-            dtmc.next_var_set.get(),
+            dtmc.state.next_var_set.get(),
         ));
 
-        // Fix up current variable restrict
-        matmul.replace(dd::add_mask(matmul.get(), dtmc.get_reachable_bdd()));
+        matmul.replace(dd::add_mask(matmul.get(), reachable));
 
         sol_prime.replace(dd::add_plus(matmul.get(), b_prime.get()));
 
@@ -205,12 +178,30 @@ fn solve_jacobi(dtmc: &mut SymbolicDTMC, a: AddNode, b: AddNode, init: AddNode) 
     }
 }
 
-fn prob0(dtmc: &mut SymbolicDTMC, phi1: BddNode, phi2: BddNode) -> BddNode {
+fn prob0(dtmc: &SymbolicDTMC, phi1: BddNode, phi2: BddNode) -> BddNode {
+    protected_bdd!(not_phi2, dd::bdd_not(phi2));
+    protected_bdd!(s_curr_care, dd::bdd_and(phi1, not_phi2.get()));
+    if s_curr_care.get() == dd::bdd_zero() {
+        return dd::bdd_and(dtmc.get_reachable_bdd(), not_phi2.get());
+    }
+
+    // Restrict T_01 on `(phi1 | phi2)'` (no fix-up needed) and `s_curr_care` (fixed up by `step`).
+    protected_bdd!(phi1_or_phi2, dd::bdd_or(phi1, phi2));
+    protected_bdd!(
+        s_next_care,
+        dd::bdd_swap_variables(phi1_or_phi2.get(), dtmc.state.curr_to_next_map.get())
+    );
+    protected_bdd!(
+        t01_restricted,
+        dd::bdd_restrict(dtmc.get_transitions_01(), s_next_care.get())
+    );
+    t01_restricted.replace(dd::bdd_restrict(t01_restricted.get(), s_curr_care.get()));
+
     protected_bdd!(sol, phi2);
-    protected_bdd!(sol_next, sol.get());
-    protected_bdd!(post, sol.get());
-    protected_bdd!(step, sol.get());
-    protected_bdd!(sol_prime, sol.get());
+    protected_bdd!(sol_next);
+    protected_bdd!(post);
+    protected_bdd!(step);
+    protected_bdd!(sol_prime);
     let mut iterations = 0usize;
 
     loop {
@@ -218,16 +209,16 @@ fn prob0(dtmc: &mut SymbolicDTMC, phi1: BddNode, phi2: BddNode) -> BddNode {
 
         sol_next.replace(dd::bdd_compose_with_map(
             sol.get(),
-            dtmc.curr_to_next_map.get(),
+            dtmc.state.curr_to_next_map.get(),
         ));
 
         post.replace(dd::bdd_and_then_existsabs(
-            dtmc.get_transitions_01(),
+            t01_restricted.get(),
             sol_next.get(),
-            dtmc.next_var_set.get(),
+            dtmc.state.next_var_set.get(),
         ));
 
-        step.replace(dd::bdd_and(phi1, post.get()));
+        step.replace(dd::bdd_and(s_curr_care.get(), post.get()));
 
         sol_prime.replace(dd::bdd_or(sol.get(), step.get()));
 
@@ -245,15 +236,39 @@ fn prob0(dtmc: &mut SymbolicDTMC, phi1: BddNode, phi2: BddNode) -> BddNode {
     dd::bdd_and(reachable, not_sol.get())
 }
 
-fn prob1(dtmc: &mut SymbolicDTMC, phi1: BddNode, phi2: BddNode, s_no: BddNode) -> BddNode {
+fn prob1(dtmc: &SymbolicDTMC, phi1: BddNode, phi2: BddNode, s_no: BddNode) -> BddNode {
+    if s_no == dd::bdd_zero() {
+        return dtmc.get_reachable_bdd();
+    }
+
     protected_bdd!(not_phi2, dd::bdd_not(phi2));
     protected_bdd!(phi1_and_not_phi2, dd::bdd_and(phi1, not_phi2.get()));
+    protected_bdd!(not_s_no, dd::bdd_not(s_no));
+    protected_bdd!(
+        s_curr_care,
+        dd::bdd_and(phi1_and_not_phi2.get(), not_s_no.get())
+    );
+    if s_curr_care.get() == dd::bdd_zero() {
+        return dd::bdd_and(dtmc.get_reachable_bdd(), not_s_no.get());
+    }
+
+    // Restrict T_01 on `(s_no | s_curr_care)'` and `s_curr_care`.
+    protected_bdd!(sol_domain, dd::bdd_or(s_no, s_curr_care.get()));
+    protected_bdd!(
+        s_next_care,
+        dd::bdd_swap_variables(sol_domain.get(), dtmc.state.curr_to_next_map.get())
+    );
+    protected_bdd!(
+        t01_restricted,
+        dd::bdd_restrict(dtmc.get_transitions_01(), s_next_care.get())
+    );
+    t01_restricted.replace(dd::bdd_restrict(t01_restricted.get(), s_curr_care.get()));
 
     protected_bdd!(sol, s_no);
-    protected_bdd!(sol_next, sol.get());
-    protected_bdd!(post, sol.get());
-    protected_bdd!(step, sol.get());
-    protected_bdd!(sol_prime, sol.get());
+    protected_bdd!(sol_next);
+    protected_bdd!(post);
+    protected_bdd!(step);
+    protected_bdd!(sol_prime);
     let mut iterations = 0usize;
 
     loop {
@@ -261,16 +276,16 @@ fn prob1(dtmc: &mut SymbolicDTMC, phi1: BddNode, phi2: BddNode, s_no: BddNode) -
 
         sol_next.replace(dd::bdd_compose_with_map(
             sol.get(),
-            dtmc.curr_to_next_map.get(),
+            dtmc.state.curr_to_next_map.get(),
         ));
 
         post.replace(dd::bdd_and_then_existsabs(
-            dtmc.get_transitions_01(),
+            t01_restricted.get(),
             sol_next.get(),
-            dtmc.next_var_set.get(),
+            dtmc.state.next_var_set.get(),
         ));
 
-        step.replace(dd::bdd_and(phi1_and_not_phi2.get(), post.get()));
+        step.replace(dd::bdd_and(s_curr_care.get(), post.get()));
 
         sol_prime.replace(dd::bdd_or(sol.get(), step.get()));
 
@@ -293,8 +308,14 @@ fn check_unbounded_until_probability_add(
     phi2: &Expr,
 ) -> AddNode {
     info!("Checking unbounded until");
-    protected_bdd!(phi1_bdd, state_formula_to_bdd(dtmc, phi1));
-    protected_bdd!(phi2_bdd, state_formula_to_bdd(dtmc, phi2));
+    protected_bdd!(
+        phi1_bdd,
+        state_formula_to_bdd(&mut dtmc.state, &dtmc.info, phi1)
+    );
+    protected_bdd!(
+        phi2_bdd,
+        state_formula_to_bdd(&mut dtmc.state, &dtmc.info, phi2)
+    );
 
     protected_bdd!(s_no, prob0(dtmc, phi1_bdd.get(), phi2_bdd.get()));
     protected_bdd!(
@@ -310,6 +331,11 @@ fn check_unbounded_until_probability_add(
         dd::bdd_and(dtmc.get_reachable_bdd(), not_no_or_yes.get())
     );
 
+    protected_add!(b, dd::bdd_to_add(s_yes.get()));
+    if s_question.get() == dd::bdd_zero() {
+        return b.get();
+    }
+
     protected_add!(s_question_add, dd::bdd_to_add(s_question.get()));
 
     protected_add!(
@@ -322,8 +348,6 @@ fn check_unbounded_until_probability_add(
 
     protected_add!(a, dd::add_minus(identity_add.get(), t_question.get()));
 
-    protected_add!(b, dd::bdd_to_add(s_yes.get()));
-
     solve_jacobi(dtmc, a.get(), b.get(), b.get())
 }
 
@@ -335,14 +359,8 @@ fn check_bounded_release_probability_add(
     k: u32,
 ) -> AddNode {
     info!("Checking bounded release with bound k={}", k);
-    let not_phi1 = Expr::UnaryOp {
-        op: UnOp::Not,
-        operand: Box::new(phi1.clone()),
-    };
-    let not_phi2 = Expr::UnaryOp {
-        op: UnOp::Not,
-        operand: Box::new(phi2.clone()),
-    };
+    let not_phi1 = negate_expr(phi1);
+    let not_phi2 = negate_expr(phi2);
 
     protected_add!(
         tmp,
@@ -359,14 +377,8 @@ fn check_unbounded_release_probability_add(
     phi2: &Expr,
 ) -> AddNode {
     info!("Checking unbounded release");
-    let not_phi1 = Expr::UnaryOp {
-        op: UnOp::Not,
-        operand: Box::new(phi1.clone()),
-    };
-    let not_phi2 = Expr::UnaryOp {
-        op: UnOp::Not,
-        operand: Box::new(phi2.clone()),
-    };
+    let not_phi1 = negate_expr(phi1);
+    let not_phi2 = negate_expr(phi2);
 
     protected_add!(
         tmp,
@@ -376,16 +388,17 @@ fn check_unbounded_release_probability_add(
     dd::add_minus(one.get(), tmp.get())
 }
 
-/// Evaluates one property at the single initial state.
+/// Evaluates one DTMC property at the single initial state.
 pub fn evaluate_property_at_initial_state(
     dtmc: &mut SymbolicDTMC,
     property: &DTMCProperty,
 ) -> Result<PropertyEvaluation> {
+    let init = dtmc.get_init_bdd();
     match property {
         DTMCProperty::ProbQuery(PathFormula::Next(phi)) => {
             info!("Checking probability next property: {}", property);
-            let probability_add = check_next_probability_add(dtmc, phi);
-            let value = evaluate_add_in_initial_state(dtmc, probability_add);
+            protected_add!(probability_add, check_next_probability_add(dtmc, phi));
+            let value = evaluate_add_in_initial_state(&dtmc.state, init, probability_add.get());
             debug!("Computed P=? [X phi] value at initial state: {}", value);
             Ok(PropertyEvaluation::Probability(value))
         }
@@ -394,13 +407,13 @@ pub fn evaluate_property_at_initial_state(
             rhs,
             bound: Some(k_expr),
         }) => {
-            let k = match k_expr.as_ref() {
-                Expr::IntLit(v) if *v >= 0 => *v as u32,
-                _ => bail!("Bounded-until bound must be a non-negative integer literal"),
-            };
+            let k = parse_non_negative_bound(k_expr, "Bounded-until")?;
             info!("Checking bounded-until property: {}", property);
-            let probability_add = check_bounded_until_probability_add(dtmc, lhs, rhs, k);
-            let value = evaluate_add_in_initial_state(dtmc, probability_add);
+            protected_add!(
+                probability_add,
+                check_bounded_until_probability_add(dtmc, lhs, rhs, k)
+            );
+            let value = evaluate_add_in_initial_state(&dtmc.state, init, probability_add.get());
             debug!(
                 "Computed P=? [phi1 U<=k phi2] value at initial state: {}",
                 value
@@ -413,8 +426,11 @@ pub fn evaluate_property_at_initial_state(
             bound: None,
         }) => {
             info!("Checking unbounded-until property: {}", property);
-            let probability_add = check_unbounded_until_probability_add(dtmc, lhs, rhs);
-            let value = evaluate_add_in_initial_state(dtmc, probability_add);
+            protected_add!(
+                probability_add,
+                check_unbounded_until_probability_add(dtmc, lhs, rhs)
+            );
+            let value = evaluate_add_in_initial_state(&dtmc.state, init, probability_add.get());
             debug!(
                 "Computed P=? [phi1 U phi2] value at initial state: {}",
                 value
@@ -426,13 +442,13 @@ pub fn evaluate_property_at_initial_state(
             rhs,
             bound: Some(k_expr),
         }) => {
-            let k = match k_expr.as_ref() {
-                Expr::IntLit(v) if *v >= 0 => *v as u32,
-                _ => bail!("Bounded-release bound must be a non-negative integer literal"),
-            };
+            let k = parse_non_negative_bound(k_expr, "Bounded-release")?;
             info!("Checking bounded-release property: {}", property);
-            let probability_add = check_bounded_release_probability_add(dtmc, lhs, rhs, k);
-            let value = evaluate_add_in_initial_state(dtmc, probability_add);
+            protected_add!(
+                probability_add,
+                check_bounded_release_probability_add(dtmc, lhs, rhs, k)
+            );
+            let value = evaluate_add_in_initial_state(&dtmc.state, init, probability_add.get());
             debug!(
                 "Computed P=? [phi1 R<=k phi2] value at initial state: {}",
                 value
@@ -445,8 +461,11 @@ pub fn evaluate_property_at_initial_state(
             bound: None,
         }) => {
             info!("Checking unbounded-release property: {}", property);
-            let probability_add = check_unbounded_release_probability_add(dtmc, lhs, rhs);
-            let value = evaluate_add_in_initial_state(dtmc, probability_add);
+            protected_add!(
+                probability_add,
+                check_unbounded_release_probability_add(dtmc, lhs, rhs)
+            );
+            let value = evaluate_add_in_initial_state(&dtmc.state, init, probability_add.get());
             debug!(
                 "Computed P=? [phi1 R phi2] value at initial state: {}",
                 value

@@ -40,3 +40,12 @@ Following Parker's thesis (Ch. 4.2), nondeterministic choice variables $A = (A_{
 Reachability projects out $A$ once ($R_{01}(s, s') = \exists a.\, T_{01}(s, a, s')$) before running BFS; reachable dead-end states receive a single canonical self-loop at `nd_zero(a)` with probability 1.
 
 ### Algorithms
+Symbolic MDP checking lives in [src/sym_check/mdp.rs](../src/sym_check/mdp.rs) and implements the algorithms from Parker's thesis (Ch. 5, Sections 5.1--5.3), paired with `prismulti`'s Coudert--Madre `(MT)BDD` `restrict` optimizations (see [dd_restrict.md](dd_restrict.md)):
+
+- **Resolving nondeterminism:** Given $W(s, a) = \sum_{s'} T_{\text{act}}(s, a, s') \cdot V(s')$, `Pmax` masks `W` to $M_{\text{act}}(s, a)$ before `add_max_abstract` over $A$; `Pmin` replaces invalid choices $(s, a) \notin M_{\text{act}}(s, a)$ with finite sentinel `2.0` via `add_ite` before `add_min_abstract` and masking to active states.
+- **Next (`Popt=? [X phi]`):** Matrix-vector multiply `T` with `swap(I_phi, S -> S')`, then resolve nondeterminism over $A$.
+- **Bounded Until (`Popt=? [phi1 U<=k phi2]`):** Restrict $T_?$ on $(S_{\text{yes}} \cup S_?)'$ (no fix-up needed) and $M_?(s, a)$ (fixed up by `resolve_nd_choice`), then iterate $k$ Bellman backups $V_i = I_{S_{\text{yes}}} + \operatorname*{opt}_{a \in M_?} \sum_{s'} T_?(s, a, s') V_{i-1}(s')$.
+- **Unbounded Until (`Popt=? [phi1 U phi2]`):**
+  - Precomputation over `bdd_restrict`-minimised $T_{01}$ / $R_{01}$ and $M$: `Prob0E` + `Prob1A` for `Pmin`; `Prob0A` + nested fixpoint `Prob1E` for `Pmax`.
+  - Value iteration on $S_? = S_R \setminus (S_{\text{no}} \cup S_{\text{yes}})$ with the same `add_restrict` setup, starting from $I_{S_{\text{yes}}}$ until sup-norm $\le \epsilon$ (exiting immediately with 0 iterations when $S_? = \emptyset$).
+- **Release (`R`, `R<=k`, `G`, `G<=k`):** Reduced to until via max/min duality: $P_{\text{opt}}[\phi_1\; R\; \phi_2] = 1 - P_{\text{opt.flip()}}[\neg\phi_1\; U\; \neg\phi_2]$.
