@@ -48,9 +48,9 @@ We support the following numerical properties for DTMCs:
 - `P=? [G<=k phi]` is the same as `P=? [false R<=k phi]`
 
 ### Parsing and Semantic Analysis Implementation Notes
-DTMCs are parsed by [parse_dtmc](../src/parser.rs) and represented by [DTMCAst](../src/ast.rs). We then pass them through semantic analysis to do type checking, constant folding, and desugaring of commands without action labels. This modifies the AST and produces [DTMCModelInfo](../src/analyze.rs) which is later used for model checking.
+DTMCs are parsed by [parse_dtmc](../src/parser.rs) and represented by [DTMCAst](../src/ast.rs). We then pass them through semantic analysis to perform renamed-module expansion (simultaneously renaming variables, expressions, and explicit action labels), type checking, constant folding, and action metadata collection. This modifies the AST and produces [DTMCModelInfo](../src/analyze.rs) which is later used for model checking.
 
-Specifically regarding desugarinig if module `M` has commands without action labels, we will desugar them into commands with the same unique action label `__M_action__`.
+Unlabeled commands remain unlabeled (`labels == []`) after semantic analysis rather than being rewritten to synthetic action labels; they are tracked separately in `BasicModelInfo::async_cmd_counts` and handled directly during symbolic construction so only the owning module transitions while all other modules stutter.
 
 Properties are parsed by [parse_dtmc_props](../src/parser.rs) and represented by [ParsedProps](../src/parser.rs). We merge this together with the model AST within DTMCAst, also merging the declared constants, before passing it to semantic analysis. This allows us to do constant folding and resolution that incorporates constants from both the model and property files.
 

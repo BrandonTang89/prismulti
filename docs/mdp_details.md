@@ -5,11 +5,14 @@ MDPs are single-agent models where at every state, the agent selects one of the 
 
 Like in DTMCs, a MDP model consists of modules, each with local variables and commands. Each command contains a single action label, a guard, and a probabilistic update. 
 
-Each action label corresponds to a group of agent-actions that can be taken. We let $\overline{M}_a$ be the set of modules that have at least one command with action label $a$. At each state $s$, the agent can choose any action $a$ such that for every module $m \in \overline{M}_a$, there is at least one enabled command in $m$ with action label $a$. For each $m \in \overline{M}_a$, it can choose which enabled command in $m$ with action label $a$ to execute. The update is then the combination of the updates of the chosen commands in each module. For modules $m \notin \overline{M}_a$, that do not have any command with action label $a$, they remain unchanged.
+For each action label $a$, let $\overline{M}_a$ be the set of modules containing at least one command with label $a$. Action $a$ is enabled in state $s$ if every module $m \in \overline{M}_a$ has at least one enabled $a$-command. When $a$ is chosen, each $m \in \overline{M}_a$ executes one of its enabled $a$-commands (producing the independent product of their probability distributions), while all modules $m \notin \overline{M}_a$ remain unchanged.
 
-As syntactic sugar, we allow commands without an action label. Such commands are assumed to have an implicit action label that is unique to the module and shared by all commands in the same module without an explicit action label.
+Commands without an action label (`[]`) act as module-private asynchronous transitions: only the owning module updates while all other modules stutter, and multiple enabled unlabeled commands in a module form distinct nondeterministic choices.
 
 States with no available actions are called "dead-end" states. We add a self-loop with probability 1 to each dead-end state to ensure that the transition relation is total.
+
+### Semantic Analysis Notes
+Unlabeled commands remain unmutated (`labels == []`) in the AST and are tracked separately from explicit actions in `BasicModelInfo` (`explicit_actions`, `modules_of_act`, `act_cmd_counts`, `async_cmd_counts`). This avoids synthetic label collisions and keeps the AST clean for future features like transition rewards (`[]`), SMGs, and CSGs. Renamed modules simultaneously rename variables, expressions, and explicit action labels while leaving unlabeled commands unlabeled.
 
 ### Properties
 We support the following types of properties for MDPs:

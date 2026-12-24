@@ -8,14 +8,56 @@ use anyhow::{Result, anyhow, bail};
 pub struct BasicModelInfo {
     pub module_names: Vec<String>,
 
-    /// action label -> Vec(modules with commands with this label)
+    /// Explicit action labels in deterministic first-appearance order.
+    pub explicit_actions: Vec<String>,
+
+    /// Explicit action label -> Vec(modules with commands with this label),
+    /// in module declaration order. Does not include unlabeled commands.
     pub modules_of_act: HashMap<String, Vec<String>>,
+
+    /// Module name -> count of unlabeled (asynchronous) commands in that module.
+    pub async_cmd_counts: HashMap<String, usize>,
+
+    /// Explicit action label -> (module name -> count of commands with that label).
+    pub act_cmd_counts: HashMap<String, HashMap<String, usize>>,
 
     /// LocalVarName -> ModuleName
     pub module_of_var: HashMap<String, String>,
 
     /// VariableName -> (lo, hi)
     pub var_bounds: HashMap<String, (i32, i32)>,
+}
+
+impl BasicModelInfo {
+    /// Returns true when an explicit action synchronises two or more modules.
+    pub fn is_sync_action(&self, act: &str) -> bool {
+        self.modules_of_act
+            .get(act)
+            .is_some_and(|modules| modules.len() >= 2)
+    }
+
+    /// Returns module names (in declaration order) that have at least one unlabeled command.
+    pub fn async_modules(&self) -> Vec<&str> {
+        self.module_names
+            .iter()
+            .filter(|m| self.async_cmd_count(m) > 0)
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// Number of unlabeled (asynchronous) commands in `module`.
+    pub fn async_cmd_count(&self, module: &str) -> usize {
+        self.async_cmd_counts.get(module).copied().unwrap_or(0)
+    }
+
+    /// Number of commands with explicit action `act` in `module`.
+    pub fn cmd_count_for_action(&self, act: &str, module: &str) -> usize {
+        self.act_cmd_counts
+            .get(act)
+            .and_then(|per_mod| per_mod.get(module))
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 pub type DTMCModelInfo = BasicModelInfo;
@@ -667,6 +709,11 @@ fn apply_module_renames(module: &mut Module, renames: &HashMap<String, String>) 
     }
 
     for command in &mut module.commands {
+        for label in &mut command.labels {
+            if let Some(new_label) = renames.get(label) {
+                *label = new_label.clone();
+            }
+        }
         rename_box_expr(&mut command.guard, renames);
         for update in &mut command.updates {
             rename_box_expr(&mut update.prob, renames);
@@ -933,8 +980,8 @@ fn type_check_expr(expr: &Expr, symbol_types: &HashMap<String, TypeKind>) -> Res
 /// 5. folds constants through commands and validates guards/probabilities/assignments,
 /// 6. Expand labels, resolving nested labels
 /// 7. folds constants and labels through properties and validates path formulas,
-/// 8. inserts default actions for unlabeled commands and validates label usage,
-/// 9. collects module/action/variable metadata for symbolic construction.
+/// 8. validates command action labels (leaving unlabeled commands as `labels == []`),
+/// 9. collects module/action/asynchronous-command/variable metadata for symbolic construction.
 pub fn analyse_basic_model(
     model: &mut BasicAst,
     const_overrides: &HashMap<String, String>,
@@ -1090,37 +1137,40 @@ pub fn analyse_basic_model(
 
     let _labels_by_name = analyze_labels(&mut model.labels, &symbol_types, &constant_values)?;
 
+    let mut explicit_actions: Vec<String> = Vec::new();
     let mut synchronisation_actions: HashMap<String, Vec<String>> = HashMap::new();
+    let mut async_cmd_counts: HashMap<String, usize> = HashMap::new();
+    let mut act_cmd_counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
     let mut local_variables: HashMap<String, String> = HashMap::new();
     let mut var_bounds: HashMap<String, (i32, i32)> = HashMap::new();
 
-    for module in &mut model.modules {
-        let default_module_label = format!("__{}_action__", module.name);
-        for command in &mut module.commands {
-            if command.labels.is_empty() {
-                command.labels.push(default_module_label.clone());
-            } else if command.labels.len() == 1 {
-                if command.labels[0] == default_module_label {
+    for module in &model.modules {
+        for command in &module.commands {
+            match command.labels.as_slice() {
+                [] => {
+                    *async_cmd_counts.entry(module.name.clone()).or_insert(0) += 1;
+                }
+                [action] => {
+                    if let Some(modules) = synchronisation_actions.get_mut(action) {
+                        if modules.last() != Some(&module.name) {
+                            modules.push(module.name.clone());
+                        }
+                    } else {
+                        explicit_actions.push(action.clone());
+                        synchronisation_actions.insert(action.clone(), vec![module.name.clone()]);
+                    }
+                    *act_cmd_counts
+                        .entry(action.clone())
+                        .or_default()
+                        .entry(module.name.clone())
+                        .or_insert(0) += 1;
+                }
+                _ => {
                     bail!(
-                        "Explicit action label '{}' conflicts with default label for module '{}'. Please rename the action or the module.",
-                        default_module_label,
-                        module.name
+                        "Multiple action labels on a single command are not supported: {:?}",
+                        command.labels
                     );
                 }
-            } else {
-                bail!(
-                    "Multiple action labels on a single command are not supported: {:?}",
-                    command.labels
-                );
-            }
-
-            let action = &command.labels[0];
-            if let Some(modules) = synchronisation_actions.get_mut(action) {
-                if modules.last() != Some(&module.name) {
-                    modules.push(module.name.clone());
-                }
-            } else {
-                synchronisation_actions.insert(action.clone(), vec![module.name.clone()]);
             }
         }
 
@@ -1156,7 +1206,10 @@ pub fn analyse_basic_model(
 
     Ok(BasicModelInfo {
         module_names: model.modules.iter().map(|m| m.name.clone()).collect(),
+        explicit_actions,
         modules_of_act: synchronisation_actions,
+        async_cmd_counts,
+        act_cmd_counts,
         module_of_var: local_variables,
         var_bounds,
     })

@@ -25,7 +25,9 @@ struct SymbolicCommand {
 struct SymbolicModule {
     /// Referenced ADD identity relation for this module (`x' = x` for all locals).
     ident: ProtectedAddSlot,
-    /// Referenced command transitions grouped by action label.
+    /// Referenced unlabeled (asynchronous) command transitions.
+    async_commands: Vec<SymbolicCommand>,
+    /// Referenced command transitions grouped by explicit action label.
     commands_by_action: HashMap<String, Vec<SymbolicCommand>>,
 }
 
@@ -329,21 +331,23 @@ fn translate_module(module: &Module, dtmc: &mut SymbolicDTMC) -> SymbolicModule 
     }
     let ident = dd::bdd_to_add(ident.get());
 
+    let mut async_commands = Vec::new();
     let mut commands_by_action: HashMap<String, Vec<SymbolicCommand>> = HashMap::new();
     for cmd in &module.commands {
         let symbolic_cmd = translate_command(cmd, &module_local_vars, dtmc);
-        assert!(
-            cmd.labels.len() == 1,
-            "DTMCs should have exactly one label per command after analysis"
-        );
-        commands_by_action
-            .entry(cmd.labels[0].clone())
-            .or_default()
-            .push(symbolic_cmd);
+        match cmd.labels.as_slice() {
+            [] => async_commands.push(symbolic_cmd),
+            [act] => commands_by_action
+                .entry(act.clone())
+                .or_default()
+                .push(symbolic_cmd),
+            _ => panic!("DTMCs should have at most one label per command after analysis"),
+        }
     }
 
     SymbolicModule {
         ident: ProtectedAddSlot::new(ident),
+        async_commands,
         commands_by_action,
     }
 }
@@ -362,7 +366,8 @@ fn translate_dtmc(dtmc: &mut SymbolicDTMC) {
     let symbolic_modules = translate_modules(dtmc);
 
     protected_add!(transitions, dd::add_zero());
-    for (act, act_modules) in &dtmc.info.modules_of_act {
+    for act in &dtmc.info.explicit_actions {
+        let act_modules = &dtmc.info.modules_of_act[act];
         trace!("Action '{}' is part of {:?}", act, act_modules);
         protected_add!(act_trans, dd::add_const(1.0));
 
@@ -382,6 +387,27 @@ fn translate_dtmc(dtmc: &mut SymbolicDTMC) {
         }
 
         transitions.set(dd::add_plus(transitions.get(), act_trans.get()));
+    }
+
+    // Unlabeled (asynchronous) commands: only the owning module transitions; all others stutter.
+    for module_name in dtmc.ast.modules.iter().map(|m| &m.name) {
+        let async_cmds = &symbolic_modules[module_name].async_commands;
+        if async_cmds.is_empty() {
+            continue;
+        }
+        protected_add!(mod_trans, dd::add_zero());
+        for cmd in async_cmds {
+            mod_trans.set(dd::add_plus(mod_trans.get(), cmd.transition.get()));
+        }
+        for other_name in dtmc.ast.modules.iter().map(|m| &m.name) {
+            if other_name != module_name {
+                mod_trans.set(dd::add_times(
+                    mod_trans.get(),
+                    symbolic_modules[other_name].ident.get(),
+                ));
+            }
+        }
+        transitions.set(dd::add_plus(transitions.get(), mod_trans.get()));
     }
 
     transitions.set(dd::unif(transitions.get(), dtmc.next_var_set.get()));
