@@ -58,10 +58,12 @@
                   (pkgs.lib.hasInfix "/docs/" path)
                   || (pkgs.lib.hasInfix "/tests/dtmc/" path)
                   || (pkgs.lib.hasInfix "/tests/mdp/" path)
+                  || (pkgs.lib.hasInfix "/tests/csg/" path)
                   || (pkgs.lib.hasInfix "/crates/sylvan-sys-prismulti/wrapper" path)
                   || (pkgs.lib.hasSuffix ".md" baseName)
                   || (pkgs.lib.hasSuffix ".prism" baseName)
                   || (pkgs.lib.hasSuffix ".prop" baseName)
+                  || (pkgs.lib.hasSuffix ".props" baseName)
                   || (pkgs.lib.hasSuffix ".lalrpop" baseName);
               in
               pkgs.lib.cleanSourceWith {

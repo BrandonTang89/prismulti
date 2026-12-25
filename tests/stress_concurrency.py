@@ -24,6 +24,8 @@ DEFAULT_DD_SUITES = (
     "dtmc_sym_check_tests",
     "mdp_sym_constr_tests",
     "mdp_sym_check_tests",
+    "csg_sym_constr_tests",
+    "csg_sym_check_tests",
 )
 
 

@@ -23,8 +23,10 @@ pub const SYLVAN_INVALID: MTBDD = MTBDD_INVALID;
 
 /// Lace work-stealing runtime bindings.
 pub mod lace {
-    use core::ffi::{c_int, c_uint};
+    use core::ffi::{c_int, c_uint, c_void};
     use core::marker::{PhantomData, PhantomPinned};
+
+    pub type LACE_FOR_CB = extern "C" fn(usize, *const c_void);
 
     /// Opaque Lace worker handle passed to Lace callbacks.
     #[repr(C)]
@@ -45,6 +47,13 @@ pub mod lace {
         pub fn Lace_stop();
         pub fn Lace_workers() -> c_uint;
         pub fn Lace_is_worker() -> c_int;
+        pub fn Lace_parallel_for(
+            start: usize,
+            end: usize,
+            grain: usize,
+            cb: LACE_FOR_CB,
+            ctx: *const c_void,
+        );
     }
 }
 
@@ -99,6 +108,7 @@ pub mod mtbdd {
         extern "C" fn(*mut WorkerP, *mut Task, *mut MTBDD, *mut MTBDD) -> MTBDD;
     pub type MTBDD_APPLYP_OP =
         extern "C" fn(*mut WorkerP, *mut Task, *mut MTBDD, *mut MTBDD, usize) -> MTBDD;
+    pub type MTBDD_UAPPLY_OP = extern "C" fn(*mut WorkerP, *mut Task, MTBDD, usize) -> MTBDD;
 
     unsafe extern "C" {
         pub fn Sylvan_init_mtbdd();
@@ -121,6 +131,8 @@ pub mod mtbdd {
         pub fn Sylvan_mtbdd_plus(a: MTBDD, b: MTBDD) -> MTBDD;
         pub fn Sylvan_mtbdd_minus(a: MTBDD, b: MTBDD) -> MTBDD;
         pub fn Sylvan_mtbdd_times(a: MTBDD, b: MTBDD) -> MTBDD;
+        pub fn Sylvan_mtbdd_min(a: MTBDD, b: MTBDD) -> MTBDD;
+        pub fn Sylvan_mtbdd_max(a: MTBDD, b: MTBDD) -> MTBDD;
         pub fn Sylvan_mtbdd_ite(f: MTBDD, g: MTBDD, h: MTBDD) -> MTBDD;
 
         pub fn Sylvan_mtbdd_apply(a: MTBDD, b: MTBDD, op: MTBDD_APPLY_OP) -> MTBDD;
@@ -131,6 +143,7 @@ pub mod mtbdd {
             op: MTBDD_APPLYP_OP,
             opid: u64,
         ) -> MTBDD;
+        pub fn Sylvan_mtbdd_uapply(dd: MTBDD, op: MTBDD_UAPPLY_OP, param: usize) -> MTBDD;
 
         pub fn Sylvan_mtbdd_abstract_plus(dd: MTBDD, v: MTBDD) -> MTBDD;
         pub fn Sylvan_mtbdd_abstract_max(dd: MTBDD, v: MTBDD) -> MTBDD;

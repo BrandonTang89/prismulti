@@ -1,0 +1,5 @@
+// Expected: 0.7
+<<2>> Pmax=? [ X (m=1) ]
+
+// Expected: 0.6
+<<1>> Pmax=? [ X (m=1) ]

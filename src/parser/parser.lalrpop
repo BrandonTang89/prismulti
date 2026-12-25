@@ -1,4 +1,5 @@
 use std::str::FromStr;
+use lalrpop_util::ParseError;
 use crate::ast::*;
 
 grammar;
@@ -26,15 +27,52 @@ ModelItems: BasicAst = {
         let mut constants = Vec::new();
         let mut renamed_modules = Vec::new();
         let mut labels = Vec::new();
+        let mut formulas = Vec::new();
 
-        for (mut item_modules, mut item_constants, mut item_renamed_modules, mut item_labels) in items {
+        for (
+            mut item_modules,
+            mut item_constants,
+            mut item_renamed_modules,
+            mut item_labels,
+            mut item_formulas,
+        ) in items {
             modules.append(&mut item_modules);
             constants.append(&mut item_constants);
             renamed_modules.append(&mut item_renamed_modules);
             labels.append(&mut item_labels);
+            formulas.append(&mut item_formulas);
         }
 
-        BasicAst { modules, constants, renamed_modules, labels }
+        BasicAst { modules, constants, renamed_modules, labels, formulas }
+    }
+};
+
+CSGModelItems: (BasicAst, Vec<PlayerDecl>) = {
+    <items:CSGTopLevelItem*> => {
+        let mut modules = Vec::new();
+        let mut constants = Vec::new();
+        let mut renamed_modules = Vec::new();
+        let mut labels = Vec::new();
+        let mut formulas = Vec::new();
+        let mut players = Vec::new();
+
+        for (
+            mut item_modules,
+            mut item_constants,
+            mut item_renamed_modules,
+            mut item_labels,
+            mut item_formulas,
+            mut item_players,
+        ) in items {
+            modules.append(&mut item_modules);
+            constants.append(&mut item_constants);
+            renamed_modules.append(&mut item_renamed_modules);
+            labels.append(&mut item_labels);
+            formulas.append(&mut item_formulas);
+            players.append(&mut item_players);
+        }
+
+        (BasicAst { modules, constants, renamed_modules, labels, formulas }, players)
     }
 };
 
@@ -44,6 +82,17 @@ pub DTMC: DTMCAst = {
 
 pub MDP: MDPAst = {
     "mdp" <model:ModelItems> => MDPAst::with_basic(model)
+};
+
+pub CSG: CSGAst = {
+    "csg" <pair:CSGModelItems> => {
+        let (basic, players) = pair;
+        Ast {
+            basic,
+            model: Csg { players },
+            properties: Vec::new(),
+        }
+    }
 };
 
 pub DTMCProps: (Vec<(String, ConstDecl)>, Vec<DTMCProperty>) = {
@@ -74,6 +123,20 @@ pub MDPProps: (Vec<(String, ConstDecl)>, Vec<MDPProperty>) = {
     }
 };
 
+pub CSGProps: (Vec<(String, ConstDecl)>, Vec<CSGProperty>) = {
+    <items:CSGPropTopLevelItem*> => {
+        let mut constants = Vec::new();
+        let mut properties = Vec::new();
+
+        for (mut item_constants, mut item_properties) in items {
+            constants.append(&mut item_constants);
+            properties.append(&mut item_properties);
+        }
+
+        (constants, properties)
+    }
+};
+
 DTMCPropTopLevelItem: (Vec<(String, ConstDecl)>, Vec<DTMCProperty>) = {
     <constant:ConstDeclStmt> => (vec![constant], vec![]),
     <property:DTMCPropertyStmt> => (vec![], vec![property]),
@@ -84,13 +147,27 @@ MDPPropTopLevelItem: (Vec<(String, ConstDecl)>, Vec<MDPProperty>) = {
     <property:MDPPropertyStmt> => (vec![], vec![property]),
 };
 
-TopLevelItem: (Vec<Module>, Vec<(String, ConstDecl)>, Vec<RenamedModule>, Vec<LabelDecl>) = {
-    <module:Module> => (vec![module], vec![], vec![], vec![]),
-    <renamed_module:RenamedModuleDecl> => (vec![], vec![], vec![renamed_module], vec![]),
-    <constant:ConstDeclStmt> => (vec![], vec![constant], vec![], vec![]),
-    <label:LabelDeclStmt> => (vec![], vec![], vec![], vec![label]),
-    <IgnoredRewardsBlock> => (vec![], vec![], vec![], vec![]),
-    <IgnoredFormulaDecl> => (vec![], vec![], vec![], vec![]),
+CSGPropTopLevelItem: (Vec<(String, ConstDecl)>, Vec<CSGProperty>) = {
+    <constant:ConstDeclStmt> => (vec![constant], vec![]),
+    <property:CSGPropertyStmt> => (vec![], vec![property]),
+};
+
+TopLevelItem: (Vec<Module>, Vec<(String, ConstDecl)>, Vec<RenamedModule>, Vec<LabelDecl>, Vec<FormulaDecl>) = {
+    <module:Module> => (vec![module], vec![], vec![], vec![], vec![]),
+    <renamed_module:RenamedModuleDecl> => (vec![], vec![], vec![renamed_module], vec![], vec![]),
+    <constant:ConstDeclStmt> => (vec![], vec![constant], vec![], vec![], vec![]),
+    <label:LabelDeclStmt> => (vec![], vec![], vec![], vec![label], vec![]),
+    <formula:FormulaDeclStmt> => (vec![], vec![], vec![], vec![], vec![formula]),
+    <IgnoredRewardsBlock> => (vec![], vec![], vec![], vec![], vec![]),
+};
+
+CSGTopLevelItem: (Vec<Module>, Vec<(String, ConstDecl)>, Vec<RenamedModule>, Vec<LabelDecl>, Vec<FormulaDecl>, Vec<PlayerDecl>) = {
+    <item:TopLevelItem> => (item.0, item.1, item.2, item.3, item.4, vec![]),
+    <player:PlayerDeclStmt> => (vec![], vec![], vec![], vec![], vec![], vec![player]),
+};
+
+PlayerDeclStmt: PlayerDecl = {
+    "player" <name:Ident> <modules:Comma<Ident>> "endplayer" => PlayerDecl { name, modules }
 };
 
 StringLit: String = {
@@ -100,8 +177,8 @@ StringLit: String = {
     }
 };
 
-IgnoredFormulaDecl: () = {
-    "formula" <Ident> "=" <Expr> ";" => ()
+FormulaDeclStmt: FormulaDecl = {
+    "formula" <name:Ident> "=" <expr:Expr> ";" => FormulaDecl { name, expr }
 };
 
 LabelDeclStmt: LabelDecl = {
@@ -205,6 +282,10 @@ ConstDeclStmt: (String, ConstDecl) = {
         => (name, ConstDecl { const_type, value: Some(value) }),
     "const" <const_type:ConstTypeDecl> <name:Ident> ";"
         => (name, ConstDecl { const_type, value: None }),
+    "const" <name:Ident> "=" <value:Expr> ";"
+        => (name, ConstDecl { const_type: ConstType::Int, value: Some(value) }),
+    "const" <name:Ident> ";"
+        => (name, ConstDecl { const_type: ConstType::Int, value: None }),
 };
 
 DTMCPropertyStmt: DTMCProperty = {
@@ -225,6 +306,76 @@ MDPPropertyStmt: MDPProperty = {
         => MDPProperty::MaxRewardQuery(psi),
     "Rmin" "=" "?" "[" <psi:PathFormulaExpr> "]"
         => MDPProperty::MinRewardQuery(psi),
+};
+
+PlayerRefItem: PlayerRef = {
+    <name:Ident> => PlayerRef::Name(name),
+    <idx:r"[0-9]+"> => PlayerRef::Index(usize::from_str(idx).unwrap()),
+};
+
+CoalitionSpec: Coalition = {
+    "<<" "*" ">>" => Coalition::All,
+    "<<" <players:Comma<PlayerRefItem>> ">>" => Coalition::Players(players),
+};
+
+CSGRewardFormulaIgnored: String = {
+    "F" <phi:PathStateExpr> => format!("F {phi}"),
+    <op:Ident> "<=" <k:BoundExpr> =>? {
+        if op == "C" {
+            Ok(format!("C<={k}"))
+        } else {
+            Err(ParseError::User { error: "expected reward operator 'C' before '<='" })
+        }
+    },
+    <op:Ident> "=" <k:BoundExpr> =>? {
+        if op == "I" {
+            Ok(format!("I={k}"))
+        } else {
+            Err(ParseError::User { error: "expected reward operator 'I' before '='" })
+        }
+    },
+    <op:Ident> =>? {
+        if op == "C" {
+            Ok("C".to_string())
+        } else {
+            Err(ParseError::User { error: "expected reward operator 'C'" })
+        }
+    },
+};
+
+CSGNonZeroSumObj: String = {
+    "P" "[" <psi:PathFormulaExpr> "]" => format!("P[{psi}]"),
+    "R" "{" <rname:StringLit> "}" "[" <rf:CSGRewardFormulaIgnored> "]"
+        => format!("R{{\"{rname}\"}}[{rf}]"),
+    "R" "[" <rf:CSGRewardFormulaIgnored> "]"
+        => format!("R[{rf}]"),
+};
+
+CSGPropertyStmt: CSGProperty = {
+    <coalition:CoalitionSpec> "Pmax" "=" "?" "[" <path:PathFormulaExpr> "]"
+        => CSGProperty::MaxProbQuery { coalition, path },
+    <coalition:CoalitionSpec> "Pmin" "=" "?" "[" <path:PathFormulaExpr> "]"
+        => CSGProperty::MinProbQuery { coalition, path },
+    <coalition:CoalitionSpec> "R" "{" <rname:StringLit> "}" <opt:Ident> "=" "?" "[" <rf:CSGRewardFormulaIgnored> "]" =>? {
+        if opt == "max" || opt == "min" {
+            Ok(CSGProperty::RewardQuery(format!("{coalition} R{{\"{rname}\"}}{opt}=? [{rf}]")))
+        } else {
+            Err(ParseError::User { error: "expected 'max' or 'min' after reward structure name" })
+        }
+    },
+    <coalition:CoalitionSpec> "Rmax" "=" "?" "[" <rf:CSGRewardFormulaIgnored> "]"
+        => CSGProperty::RewardQuery(format!("{coalition} Rmax=? [{rf}]")),
+    <coalition:CoalitionSpec> "Rmin" "=" "?" "[" <rf:CSGRewardFormulaIgnored> "]"
+        => CSGProperty::RewardQuery(format!("{coalition} Rmin=? [{rf}]")),
+    "<<" <c1:Comma<PlayerRefItem>> ":" <c2:Comma<PlayerRefItem>> ">>" <opt:Ident> "=" "?" "(" <o1:CSGNonZeroSumObj> "+" <o2:CSGNonZeroSumObj> ")" =>? {
+        if opt == "max" || opt == "min" {
+            let c1_s = c1.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
+            let c2_s = c2.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
+            Ok(CSGProperty::NonZeroSumQuery(format!("<<{c1_s}:{c2_s}>>{opt}=? ({o1} + {o2})")))
+        } else {
+            Err(ParseError::User { error: "expected 'max' or 'min' in nonzero-sum query" })
+        }
+    },
 };
 
 PathFormulaExpr: PathFormula = {
@@ -314,8 +465,10 @@ UpdateList: Vec<ProbUpdate> = {
 };
 
 ProbUpdate: ProbUpdate = {
-    <prob:Expr> ":" <assignments:AssignmentList>
+    <prob:ProbExpr> ":" <assignments:AssignmentList>
         => ProbUpdate { prob, assignments },
+    <prob:ProbExpr> ":" "true"
+        => ProbUpdate { prob, assignments: Vec::new() },
     <assignments:AssignmentList>
         => ProbUpdate { prob: Box::new(Expr::FloatLit(1.0)), assignments },
 };
@@ -447,6 +600,111 @@ PrimaryExpr: Box<Expr> = {
     "false" => Box::new(Expr::BoolLit(false)),
     "true" => Box::new(Expr::BoolLit(true)),
     <label:StringLit> => Box::new(Expr::LabelRef(label)),
+    <func:Ident> "(" <args:Comma<Expr>> ")" =>? {
+        let func = match func.as_str() {
+            "min" => BuiltinFunc::Min,
+            "max" => BuiltinFunc::Max,
+            "pow" => BuiltinFunc::Pow,
+            "floor" => BuiltinFunc::Floor,
+            _ => return Err(ParseError::User { error: "unknown built-in function (supported: min, max, pow, floor)" }),
+        };
+        Ok(Box::new(Expr::FuncCall { func, args }))
+    },
+    <var:Ident> "'" => Box::new(Expr::PrimedIdent(var)),
     <var:Ident> => Box::new(Expr::Ident(var)),
     "(" <Expr> ")",
+};
+
+// Unprimed expression grammar used for probability weights in `ProbUpdate`,
+// keeping `(v' = rhs)` assignments LR(1)-disjoint from parenthesized probabilities.
+ProbExpr: Box<Expr> = {
+    <cond:ProbOrExpr> "?" <then_branch:ProbExpr> ":" <else_branch:ProbExpr>
+        => Box::new(Expr::Ternary { cond, then_branch, else_branch }),
+    <ProbOrExpr>
+};
+
+ProbOrExpr: Box<Expr> = {
+    <head:ProbAndExpr> <tail:(<OrOp> <ProbAndExpr>)*> => {
+        let mut expr = head;
+        for (op, rhs) in tail {
+            expr = Box::new(Expr::BinOp { lhs: expr, op, rhs });
+        }
+        expr
+    }
+};
+
+ProbAndExpr: Box<Expr> = {
+    <head:ProbEqExpr> <tail:(<AndOp> <ProbEqExpr>)*> => {
+        let mut expr = head;
+        for (op, rhs) in tail {
+            expr = Box::new(Expr::BinOp { lhs: expr, op, rhs });
+        }
+        expr
+    }
+};
+
+ProbEqExpr: Box<Expr> = {
+    <head:ProbCmpExpr> <tail:(<EqOp> <ProbCmpExpr>)*> => {
+        let mut expr = head;
+        for (op, rhs) in tail {
+            expr = Box::new(Expr::BinOp { lhs: expr, op, rhs });
+        }
+        expr
+    }
+};
+
+ProbCmpExpr: Box<Expr> = {
+    <head:ProbAddExpr> <tail:(<CmpOp> <ProbAddExpr>)*> => {
+        let mut expr = head;
+        for (op, rhs) in tail {
+            expr = Box::new(Expr::BinOp { lhs: expr, op, rhs });
+        }
+        expr
+    }
+};
+
+ProbAddExpr: Box<Expr> = {
+    <head:ProbMulExpr> <tail:(<AddOp> <ProbMulExpr>)*> => {
+        let mut expr = head;
+        for (op, rhs) in tail {
+            expr = Box::new(Expr::BinOp { lhs: expr, op, rhs });
+        }
+        expr
+    }
+};
+
+ProbMulExpr: Box<Expr> = {
+    <head:ProbUnaryExpr> <tail:(<MulOp> <ProbUnaryExpr>)*> => {
+        let mut expr = head;
+        for (op, rhs) in tail {
+            expr = Box::new(Expr::BinOp { lhs: expr, op, rhs });
+        }
+        expr
+    }
+};
+
+ProbUnaryExpr: Box<Expr> = {
+    "!" <e:ProbUnaryExpr> => Box::new(Expr::UnaryOp { op: UnOp::Not, operand: e }),
+    "-" <e:ProbUnaryExpr> => Box::new(Expr::UnaryOp { op: UnOp::Neg, operand: e }),
+    <ProbPrimaryExpr>
+};
+
+ProbPrimaryExpr: Box<Expr> = {
+    r"[0-9]+" => Box::new(Expr::IntLit(i32::from_str(<>).unwrap())),
+    r"[0-9]+\.[0-9]+" => Box::new(Expr::FloatLit(f64::from_str(<>).unwrap())),
+    "false" => Box::new(Expr::BoolLit(false)),
+    "true" => Box::new(Expr::BoolLit(true)),
+    <label:StringLit> => Box::new(Expr::LabelRef(label)),
+    <func:Ident> "(" <args:Comma<ProbExpr>> ")" =>? {
+        let func = match func.as_str() {
+            "min" => BuiltinFunc::Min,
+            "max" => BuiltinFunc::Max,
+            "pow" => BuiltinFunc::Pow,
+            "floor" => BuiltinFunc::Floor,
+            _ => return Err(ParseError::User { error: "unknown built-in function (supported: min, max, pow, floor)" }),
+        };
+        Ok(Box::new(Expr::FuncCall { func, args }))
+    },
+    <var:Ident> => Box::new(Expr::Ident(var)),
+    "(" <ProbExpr> ")",
 };

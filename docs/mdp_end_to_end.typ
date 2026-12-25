@@ -69,7 +69,10 @@ The pipeline is orchestrated by `main` (`ModelType::Mdp`) in #coderef("../src/ma
 
     [2. Parsing],
     [LALRPOP parses `.prism` into `MDPAst` and `.prop` into `(constants, Vec<MDPProperty>)`, desugaring `F`/`G`/`<k`.],
-    [#coderef("../src/parser.rs", "src/parser.rs:20-43") \ #coderef("../src/parser/parser.lalrpop", "parser.lalrpop:45-87, 219-269")],
+    [#coderef("../src/parser.rs", "src/parser.rs:20-43") \ #coderef(
+        "../src/parser/parser.lalrpop",
+        "parser.lalrpop:45-87, 219-269",
+      )],
 
     [3. Analysis],
     [Expand renamed modules, resolve/fold constants, expand labels, type-check, and collect deterministic `MDPModelInfo`.],
@@ -77,15 +80,24 @@ The pipeline is orchestrated by `main` (`ModelType::Mdp`) in #coderef("../src/ma
 
     [4. Symbolic Build],
     [Allocate DD vars $A_"sel" < A_"local" < (S, S')$, translate local modules, assemble 3D ADD $T(s, a, s')$ (no `unif`).],
-    [#coderef("../src/constr_symbolic.rs", "src/constr_symbolic.rs:373-559") \ #coderef("./mdp_construction.typ", "docs/mdp_construction.typ")],
+    [#coderef("../src/constr_symbolic.rs", "src/constr_symbolic.rs:373-559") \ #coderef(
+        "./mdp_construction.typ",
+        "docs/mdp_construction.typ",
+      )],
 
     [5. Reachability],
     [Project $R_(01) = exists a. space T_(01)$, run forward BFS from $"init"(s)$, filter $T$, derive $T_(01)$ and $M(s, a)$, add `nd_zero` dead-end loops.],
-    [#coderef("../src/reachability.rs", "src/reachability.rs:63-81") \ #coderef("../src/symbolic_mdp.rs", "src/symbolic_mdp.rs:172-260")],
+    [#coderef("../src/reachability.rs", "src/reachability.rs:63-81") \ #coderef(
+        "../src/symbolic_mdp.rs",
+        "src/symbolic_mdp.rs:172-260",
+      )],
 
     [6. Model Check],
     [Compute state-value ADD $V(s)$ for each selected `Pmin=?`/`Pmax=?` property via precomputation, Bellman backup, and value iteration; evaluate at `"init"(s)`.],
-    [#coderef("../src/sym_check/mdp.rs", "src/sym_check/mdp.rs:1-811") \ #coderef("../src/sym_check/mod.rs", "src/sym_check/mod.rs:1-73")],
+    [#coderef("../src/sym_check/mdp.rs", "src/sym_check/mdp.rs:1-811") \ #coderef(
+        "../src/sym_check/mod.rs",
+        "src/sym_check/mod.rs:1-73",
+      )],
   )
 ]
 
@@ -129,19 +141,19 @@ The parser performs four canonical desugarings upfront:
 `analyse_mdp(&mut ast, &const_overrides)` (#coderef("../src/analyze.rs", "src/analyze.rs:85-102")) normalizes the AST in-place and returns `MDPModelInfo` (type alias of `BasicModelInfo`):
 
 1. *Renamed-module expansion* (`expand_renamed_modules`, #coderef("../src/analyze.rs", "src/analyze.rs:728-777")):
-   Each `module m2 = m1 [ x1=x2, a1=a2 ] endmodule` clones `m1` and *simultaneously* applies the rename map to local variable declarations, guard/update expressions, and explicit command action labels (`cmd.labels`). Simultaneous substitution ensures cyclic swaps like `[a=b, b=a]` work cleanly, while unlabeled commands (`labels == []`) remain unlabeled. Every local variable of the base module must be renamed to preserve disjoint ownership.
+  Each `module m2 = m1 [ x1=x2, a1=a2 ] endmodule` clones `m1` and *simultaneously* applies the rename map to local variable declarations, guard/update expressions, and explicit command action labels (`cmd.labels`). Simultaneous substitution ensures cyclic swaps like `[a=b, b=a]` work cleanly, while unlabeled commands (`labels == []`) remain unlabeled. Every local variable of the base module must be renamed to preserve disjoint ownership.
 2. *Constant resolution and folding* (`apply_and_resolve_constants`, #coderef("../src/analyze.rs", "src/analyze.rs:783-817")):
-   Merges CLI `--const` overrides with model and property `const` declarations, checks for missing/cyclic definitions and type mismatches, and folds all constant expressions in variable bounds, initializers, guards, update probabilities/assignments, labels, and properties into literals.
+  Merges CLI `--const` overrides with model and property `const` declarations, checks for missing/cyclic definitions and type mismatches, and folds all constant expressions in variable bounds, initializers, guards, update probabilities/assignments, labels, and properties into literals.
 3. *Label expansion* (`analyze_labels` + `expand_label_refs_in_path_formula`, #coderef("../src/analyze.rs", "src/analyze.rs:496-511, 895-933")):
-   Type-checks `label "name" = expr;` declarations (ensuring boolean type and no primed variables) and substitutes every `LabelRef` inside properties with its folded state expression.
+  Type-checks `label "name" = expr;` declarations (ensuring boolean type and no primed variables) and substitutes every `LabelRef` inside properties with its folded state expression.
 4. *Validation and metadata extraction* (`analyse_basic_model`, #coderef("../src/analyze.rs", "src/analyze.rs:985-1216")):
-   Verifies every command has at most one label (`cmd.labels.len() <= 1`), every variable belongs to a unique module, `lo <= init <= hi`, guards are `bool`, probabilities are numeric, and temporal bounds fold to non-negative integers. Populates `BasicModelInfo`:
-   - `module_names`: all modules in declaration order.
-   - `explicit_actions`: distinct explicit action labels in deterministic first-appearance order.
-   - `modules_of_act[a]`: participating module set $overline(M)_a$ in declaration order.
-   - `act_cmd_counts[a][m]`: count $|C_(m, a)|$ of $a$-commands in module $m$.
-   - `async_cmd_counts[m]`: count $|C_(m, tau)|$ of unlabeled `[]` commands in module $m$.
-   - `var_bounds[v]`: folded integer bounds $(l_v, h_v)$ (`(0, 1)` for `bool`).
+  Verifies every command has at most one label (`cmd.labels.len() <= 1`), every variable belongs to a unique module, `lo <= init <= hi`, guards are `bool`, probabilities are numeric, and temporal bounds fold to non-negative integers. Populates `BasicModelInfo`:
+  - `module_names`: all modules in declaration order.
+  - `explicit_actions`: distinct explicit action labels in deterministic first-appearance order.
+  - `modules_of_act[a]`: participating module set $overline(M)_a$ in declaration order.
+  - `act_cmd_counts[a][m]`: count $|C_(m, a)|$ of $a$-commands in module $m$.
+  - `async_cmd_counts[m]`: count $|C_(m, tau)|$ of unlabeled `[]` commands in module $m$.
+  - `var_bounds[v]`: folded integer bounds $(l_v, h_v)$ (`(0, 1)` for `bool`).
 
 #callout("Domain Restriction on NaN / ±Inf", accent: rgb("#b45309"), fill: rgb("#fffbeb"))[
   Because expression translation evaluates over the full DD bit-vector domain *before* reachability filtering and `dd::add_divide` uses unguarded IEEE-754 `f64` division, arithmetic expressions must not produce `NaN` or `±Inf` for *any* state-variable bit pattern (even unreachable or out-of-range bit encodings).
@@ -166,10 +178,10 @@ alongside cached state-space BDDs `"init"(s)`, `"reachable"(s)` (hereafter $S_R$
 Following Parker Ch. 4.2.2, `allocate_mdp_dd_vars` (#coderef("../src/constr_symbolic.rs", "src/constr_symbolic.rs:373-443")) allocates Sylvan variables strictly top-to-bottom:
 1. *$A_"sel"$ (`nd_sel_0 ..`)*: $B_"sel" = "bits"(K + U)$ bits selecting among the $K = |"explicit_actions"|$ explicit actions and $U = |"async_modules"|$ modules with unlabeled commands.
 2. *$A_"local"$ (`nd_loc_0 ..`)*: shared local-choice bit pool of width
-   $
-     B_"local" = max(max_(m in "async") "bits"(|C_(m, tau)|), quad max_(a in "Act") sum_(m in overline(M)_a) "bits"(|C_(m, a)|)),
-   $
-   where $"bits"(n) = 0$ for $n <= 1$ and $ceil(log_2 n)$ for $n >= 2$.
+  $
+    B_"local" = max(max_(m in "async") "bits"(|C_(m, tau)|), quad max_(a in "Act") sum_(m in overline(M)_a) "bits"(|C_(m, a)|)),
+  $
+  where $"bits"(n) = 0$ for $n <= 1$ and $ceil(log_2 n)$ for $n >= 2$.
 3. *Interleaved state bits $(s_0, s'_0, s_1, s'_1, dots)$*: allocated below $A = (A_"sel", A_"local")$ by `SymbolicStateSpace::allocate_state_vars`.
 
 Placing $A$ above $(S, S')$ keeps each choice's sub-ADD compact, localizes `max`/`min` abstraction over $A$ to the top $B_"nd" = B_"sel" + B_"local"$ levels, and lets `curr_to_next_map` swap $S <-> S'$ without touching $A$.
@@ -229,8 +241,8 @@ It is implemented in Sylvan as:
 Before entering any bounded-until or value-iteration loop over active state set $S_?$ with valid choices $M_? (s, a) = S_? (s) and M(s, a)$, `build_restricted_question_matrix` (#coderef("../src/sym_check/mdp.rs", "src/sym_check/mdp.rs:121-145")) pre-minimizes the transition ADD once:
 $
   T_? (s, a, s') & = bb(1)[S_? (s)] dot T(s, a, s'), \
-  T_? & <- "add_restrict"(T_?, space (S_"yes" or S_?)[S |-> S']), \
-  T_? & <- "add_restrict"(T_?, space M_?).
+             T_? & <- "add_restrict"(T_?, space (S_"yes" or S_?)[S |-> S']), \
+             T_? & <- "add_restrict"(T_?, space M_?).
 $
 
 Why both restrictions are *exact*:
@@ -284,41 +296,41 @@ where $S_"no"$ has exact probability $0$ and $S_"yes"$ has exact probability $1$
 Let $Phi_1 = "sat"(phi_1)$, $Phi_2 = "sat"(phi_2)$, and $R_(01)(s, s') = exists a. space T_(01)(s, a, s')$. Every fixpoint below pre-minimizes its transition BDD with `bdd_restrict` on its exact invariant care sets:
 
 1. *`prob0_a` ($S_"no"$ for `Pmax`, #coderef("../src/sym_check/mdp.rs", "src/sym_check/mdp.rs:222-277")):*
-   Computes states that can reach $Phi_2$ with *positive* probability under *some* adversary via a least fixpoint over the $A$-projected graph $R_(01)$ (restricted to $(Phi_1 or Phi_2)'$ and $S_"care" = Phi_1 and not Phi_2$):
-   $
-     R^((0)) = Phi_2, quad
-     R^((k+1)) = R^((k)) or (S_"care" and exists s'. space (R_(01)(s, s') and R^((k))(s'))).
-   $
-   At convergence, $S_"no" = S_R and not R^((*))$.
+  Computes states that can reach $Phi_2$ with *positive* probability under *some* adversary via a least fixpoint over the $A$-projected graph $R_(01)$ (restricted to $(Phi_1 or Phi_2)'$ and $S_"care" = Phi_1 and not Phi_2$):
+  $
+    R^((0)) = Phi_2, quad
+    R^((k+1)) = R^((k)) or (S_"care" and exists s'. space (R_(01)(s, s') and R^((k))(s'))).
+  $
+  At convergence, $S_"no" = S_R and not R^((*))$.
 
 2. *`prob0_e` ($S_"no"$ for `Pmin`, #coderef("../src/sym_check/mdp.rs", "src/sym_check/mdp.rs:281-358")):*
-   Computes states where *every* valid choice has at least one successor that eventually forces reaching $Phi_2$. Using universal-quantifier elimination $forall a. space (M => G) equiv not exists a. space (M and not G)$, with $M$ restricted to $S_"care" = Phi_1 and not Phi_2$ and $T_(01)$ restricted to $(Phi_1 or Phi_2)'$ and $S_"care" and M$:
-   $
-     G^((k))(s, a) & = exists s'. space (T_(01)(s, a, s') and R^((k))(s')), \
+  Computes states where *every* valid choice has at least one successor that eventually forces reaching $Phi_2$. Using universal-quantifier elimination $forall a. space (M => G) equiv not exists a. space (M and not G)$, with $M$ restricted to $S_"care" = Phi_1 and not Phi_2$ and $T_(01)$ restricted to $(Phi_1 or Phi_2)'$ and $S_"care" and M$:
+  $
+    G^((k))(s, a) & = exists s'. space (T_(01)(s, a, s') and R^((k))(s')), \
      R^((k+1))(s) & = R^((k))(s) or (S_"care" (s) and not exists a. space (M(s, a) and not G^((k))(s, a))),
-   $
-   starting from $R^((0)) = Phi_2$. At convergence, $S_"no" = S_R and not R^((*))$.
+  $
+  starting from $R^((0)) = Phi_2$. At convergence, $S_"no" = S_R and not R^((*))$.
 
 3. *`prob1_a` ($S_"yes"$ for `Pmin`, #coderef("../src/sym_check/mdp.rs", "src/sym_check/mdp.rs:362-424")):*
-   Given $S_"no" = text("prob0_e")(Phi_1, Phi_2)$, a state fails to achieve probability 1 under all adversaries iff some adversary can reach $S_"no"$ while staying in $Phi_1 and not Phi_2$. With $S_"care" = Phi_1 and not Phi_2 and not S_"no"$ and $R_(01)$ projected once over $A$:
-   $
-     B^((0)) = S_"no", quad
-     B^((k+1)) = B^((k)) or (S_"care" and exists s'. space (R_(01)(s, s') and B^((k))(s'))).
-   $
-   At convergence, $S_"yes" = S_R and not B^((*))$ (short-circuiting immediately to $S_R$ if $S_"no" = emptyset$).
+  Given $S_"no" = text("prob0_e")(Phi_1, Phi_2)$, a state fails to achieve probability 1 under all adversaries iff some adversary can reach $S_"no"$ while staying in $Phi_1 and not Phi_2$. With $S_"care" = Phi_1 and not Phi_2 and not S_"no"$ and $R_(01)$ projected once over $A$:
+  $
+    B^((0)) = S_"no", quad
+    B^((k+1)) = B^((k)) or (S_"care" and exists s'. space (R_(01)(s, s') and B^((k))(s'))).
+  $
+  At convergence, $S_"yes" = S_R and not B^((*))$ (short-circuiting immediately to $S_R$ if $S_"no" = emptyset$).
 
 4. *`prob1_e` ($S_"yes"$ for `Pmax`, #coderef("../src/sym_check/mdp.rs", "src/sym_check/mdp.rs:428-557")):*
-   Given $S_"no" = text("prob0_a")(Phi_1, Phi_2)$, computes the largest set $U subset.eq S_R without S_"no"$ from which an adversary can reach $Phi_2$ while *never leaving $U$* via Parker's nested greatest/least fixpoint:
-   - Initialize $U <- S_R and not S_"no"$.
-   - *Outer greatest fixpoint:*
-     - Compute *safe choices* whose every reachable successor stays in $U$:
-       $
-         "unsafe"(s, a) & = exists s'. space (T_(01)(s, a, s') and (S_R and not U)(s')), \
-         "safe"(s, a) & = M(s, a) and not "unsafe"(s, a).
-       $
-     - Project out $A$ *once per outer iteration*: $R_"safe" (s, s') = exists a. space (T_(01)(s, a, s') and "safe"(s, a))$, then `bdd_restrict` $R_"safe"$ to $(Phi_2 or (U and Phi_1 and not Phi_2))'$ and $U and Phi_1 and not Phi_2$.
-     - *Inner least fixpoint:* Compute $V = mu V. space Phi_2 or ((U and Phi_1 and not Phi_2) and exists s'. space (R_"safe" (s, s') and V(s')))$.
-     - If $V = U$, stop and return $S_"yes" = U$; otherwise set $U <- V$ and repeat.
+  Given $S_"no" = text("prob0_a")(Phi_1, Phi_2)$, computes the largest set $U subset.eq S_R without S_"no"$ from which an adversary can reach $Phi_2$ while *never leaving $U$* via Parker's nested greatest/least fixpoint:
+  - Initialize $U <- S_R and not S_"no"$.
+  - *Outer greatest fixpoint:*
+    - Compute *safe choices* whose every reachable successor stays in $U$:
+      $
+        "unsafe"(s, a) & = exists s'. space (T_(01)(s, a, s') and (S_R and not U)(s')), \
+          "safe"(s, a) & = M(s, a) and not "unsafe"(s, a).
+      $
+    - Project out $A$ *once per outer iteration*: $R_"safe" (s, s') = exists a. space (T_(01)(s, a, s') and "safe"(s, a))$, then `bdd_restrict` $R_"safe"$ to $(Phi_2 or (U and Phi_1 and not Phi_2))'$ and $U and Phi_1 and not Phi_2$.
+    - *Inner least fixpoint:* Compute $V = mu V. space Phi_2 or ((U and Phi_1 and not Phi_2) and exists s'. space (R_"safe" (s, s') and V(s')))$.
+    - If $V = U$, stop and return $S_"yes" = U$; otherwise set $U <- V$ and repeat.
 
 #callout("Why Precomputation Matters Beyond Speed")[
   1. *Zero-iteration exactness:* Qualitative properties (like liveness `Pmin=? [F "finished"] = 1` on `consensus_coin2`, `phil_nofair3`, `leader_async3`, `firewire_abst`) satisfy $S_? = emptyset$ and finish in *0 value-iteration steps* with exact values `0.0` or `1.0`.
@@ -337,7 +349,7 @@ until `dd::add_equal_sup_norm(V^(k), V^(k+1), dd::epsilon())` holds, where `EPS 
 
 Both bounded (`R<=k`, `G<=k`) and unbounded (`R`, `G`) release properties reduce directly to until by flipping the optimization direction (#coderef("../src/sym_check/mdp.rs", "src/sym_check/mdp.rs:666-706")):
 $
-  P_"opt" [phi_1 space R space phi_2] & = 1 - P_(overline("opt")) [not phi_1 space U space not phi_2], \
+         P_"opt" [phi_1 space R space phi_2] & = 1 - P_(overline("opt")) [not phi_1 space U space not phi_2], \
   P_"opt" [phi_1 space R_(<= k) space phi_2] & = 1 - P_(overline("opt")) [not phi_1 space U_(<= k) space not phi_2],
 $
 where $overline("Max") = "Min"$ and $overline("Min") = "Max"$. For example, `Pmin=? [G !acc]` desugars to `Pmin=? [false R !acc]` and evaluates as `1 - Pmax=? [true U !!acc]`.
@@ -365,14 +377,14 @@ Walking `Pmax=? ["phi" U "target"]` and `Pmin=? ["phi" U "target"]`:
 2. *DD Allocation:* $B_"sel" = "bits"(1) = 0$, $B_"local" = "bits"(6) = 3$ (`[0, 1, 2]`), state variable `s` gets `curr = [3, 5, 7]`, `next = [4, 6, 8]`.
 3. *Reachability:* 3 BFS iterations find all 5 states reachable, 6 valid choices, 8 transition minterms, 0 dead-ends.
 4. *Precomputation:*
-   - For `Pmax`: `prob0_a` finds $S_"no" = {3, 4}$; `prob1_e` finds $S_"yes" = {2}$; so $S_? = {0, 1}$.
-   - For `Pmin`: `prob0_e` finds $S_"no" = {3, 4}$ (at $s = 1$, *both* choices reach $s = 2$ with positive prob); `prob1_a` finds $S_"yes" = {2}$; so $S_? = {0, 1}$.
+  - For `Pmax`: `prob0_a` finds $S_"no" = {3, 4}$; `prob1_e` finds $S_"yes" = {2}$; so $S_? = {0, 1}$.
+  - For `Pmin`: `prob0_e` finds $S_"no" = {3, 4}$ (at $s = 1$, *both* choices reach $s = 2$ with positive prob); `prob1_a` finds $S_"yes" = {2}$; so $S_? = {0, 1}$.
 5. *Value Iteration (3 iterations):*
-   - Iteration 1: $V(1) = max(0.6, 0.2) = 0.6$ (`Pmax`) or $min(0.6, 0.2) = 0.2$ (`Pmin`); $V(0) = 0$.
-   - Iteration 2: $V(0) = 1.0 dot V(1) = 0.6$ (`Pmax`) or $0.2$ (`Pmin`).
-   - Iteration 3: $norm(V^((3)) - V^((2)))_infinity = 0 <= 10^(-10)$ -> converged!
+  - Iteration 1: $V(1) = max(0.6, 0.2) = 0.6$ (`Pmax`) or $min(0.6, 0.2) = 0.2$ (`Pmin`); $V(0) = 0$.
+  - Iteration 2: $V(0) = 1.0 dot V(1) = 0.6$ (`Pmax`) or $0.2$ (`Pmin`).
+  - Iteration 3: $norm(V^((3)) - V^((2)))_infinity = 0 <= 10^(-10)$ -> converged!
 6. *Initial-State Eval:* Reads $V(s = 0) = 0.6$ (`Pmax`) and $0.2$ (`Pmin`).
-   Similarly, bounded until `U<=1` yields `0.0` (needs 2 steps from $s=0$ to $s=2$), while `U<=2` yields `0.6` / `0.2`.
+  Similarly, bounded until `U<=1` yields `0.0` (needs 2 steps from $s=0$ to $s=2$), while `U<=2` yields `0.6` / `0.2`.
 
 == Trace 2: Maximal End Component & Value Iteration (`tests/mdp/mdp_ii_accuracy.prism`)
 
@@ -454,9 +466,7 @@ Automated regression coverage is organized by pipeline stage:
     stroke: 0.6pt + luma(190),
     fill: (x, y) => if y == 0 { luma(238) } else { none },
     [*Stage / Concept*], [*File & Line*], [*Key Symbols*],
-    [CLI MDP orchestration],
-    [#coderef("../src/main.rs", "src/main.rs:265-348")],
-    [`ModelType::Mdp`, `Args`, `main`],
+    [CLI MDP orchestration], [#coderef("../src/main.rs", "src/main.rs:265-348")], [`ModelType::Mdp`, `Args`, `main`],
 
     [MDP & property parsers],
     [#coderef("../src/parser.rs", "src/parser.rs:20-43")],

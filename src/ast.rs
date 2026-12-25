@@ -1,10 +1,10 @@
-//! Abstract syntax tree (AST) types for PRISM DTMC/MDP models and properties.
+//! Abstract syntax tree (AST) types for PRISM DTMC/MDP/CSG models and properties.
 
 pub mod utils;
 
 use std::ops::{Deref, DerefMut};
 
-/// Top-level model AST parameterized by [`ModelKind`] (`Dtmc` or `Mdp`).
+/// Top-level model AST parameterized by [`ModelKind`] (`Dtmc`, `Mdp`, or `Csg`).
 #[derive(Clone, Debug)]
 pub struct Ast<M: ModelKind> {
     /// Model-kind-independent declarations (modules, constants, renames, labels).
@@ -37,10 +37,32 @@ impl ModelKind for Mdp {
     type Property = MDPProperty;
 }
 
+/// Player declaration in a CSG (`player name mod1 [, mod2, ...] endplayer`).
+#[derive(Clone, Debug)]
+pub struct PlayerDecl {
+    /// Player identifier.
+    pub name: String,
+    /// Module names controlled by this player.
+    pub modules: Vec<String>,
+}
+
+/// Model-kind extension data for Concurrent Stochastic Games (CSGs).
+#[derive(Clone, Debug, Default)]
+pub struct Csg {
+    /// Player declarations in source order.
+    pub players: Vec<PlayerDecl>,
+}
+
+impl ModelKind for Csg {
+    type Property = CSGProperty;
+}
+
 /// Concrete AST alias for PRISM DTMC models.
 pub type DTMCAst = Ast<Dtmc>;
 /// Concrete AST alias for PRISM MDP models.
 pub type MDPAst = Ast<Mdp>;
+/// Concrete AST alias for PRISM CSG models.
+pub type CSGAst = Ast<Csg>;
 
 impl<M: ModelKind + Default> Ast<M> {
     /// Wraps a parsed [`BasicAst`] with default model metadata and no properties.
@@ -67,7 +89,7 @@ impl<M: ModelKind> DerefMut for Ast<M> {
     }
 }
 
-/// Shared declarations common to DTMC and MDP PRISM models.
+/// Shared declarations common to DTMC, MDP, and CSG PRISM models.
 #[derive(Clone, Debug)]
 pub struct BasicAst {
     /// Module definitions (expanded in place during semantic analysis).
@@ -78,8 +100,17 @@ pub struct BasicAst {
     pub renamed_modules: Vec<RenamedModule>,
     /// Named boolean state-formula `label` declarations.
     pub labels: Vec<LabelDecl>,
-    // global vars
-    // functions, etc.
+    /// Named expression macro `formula` declarations (expanded before module renaming).
+    pub formulas: Vec<FormulaDecl>,
+}
+
+/// Formula macro declaration (`formula name = expr;`).
+#[derive(Clone, Debug)]
+pub struct FormulaDecl {
+    /// Formula identifier.
+    pub name: String,
+    /// Expression defining the formula.
+    pub expr: Box<Expr>,
 }
 
 /// Label declaration (`label "name" = expr;`).
@@ -209,6 +240,26 @@ pub enum Expr {
         /// Expression evaluated when `cond` is false.
         else_branch: Box<Expr>,
     },
+    /// Built-in function call (`min(...)`, `max(...)`, `pow(a, b)`, `floor(a)`).
+    FuncCall {
+        /// Built-in function kind.
+        func: BuiltinFunc,
+        /// Function arguments.
+        args: Vec<Box<Expr>>,
+    },
+}
+
+/// Supported built-in expression functions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinFunc {
+    /// Minimum of 2+ numeric arguments (`min(a, b, ...)`).
+    Min,
+    /// Maximum of 2+ numeric arguments (`max(a, b, ...)`).
+    Max,
+    /// Exponentiation (`pow(base, exp)`).
+    Pow,
+    /// Floor to integer (`floor(x)`).
+    Floor,
 }
 
 /// Unary operators.
@@ -282,6 +333,49 @@ pub enum MDPProperty {
     MinRewardQuery(PathFormula),
 }
 
+/// One player reference inside a coalition selector `<<...>>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlayerRef {
+    /// Reference by player name (e.g., `<<p1>>`).
+    Name(String),
+    /// Reference by 1-based player index (e.g., `<<1, 2>>`).
+    Index(usize),
+}
+
+/// Coalition specification in a two-coalition zero-sum rPATL property.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Coalition {
+    /// Explicit player list (`<<>>` is empty; `<<p1, p2>>` or `<<1, 2>>`).
+    Players(Vec<PlayerRef>),
+    /// All players (`<<*>>`).
+    All,
+    /// Resolved, sorted, deduplicated 0-based player indices (populated by `analyse_csg`).
+    Resolved(Vec<usize>),
+}
+
+/// Supported (and gracefully recognized unsupported) CSG property query kinds.
+#[derive(Clone, Debug)]
+pub enum CSGProperty {
+    /// Maximum zero-sum probability query (`<<C>> Pmax=? [psi]`).
+    MaxProbQuery {
+        /// Coalition aiming to maximize the probability.
+        coalition: Coalition,
+        /// Path formula.
+        path: PathFormula,
+    },
+    /// Minimum zero-sum probability query (`<<C>> Pmin=? [psi]`).
+    MinProbQuery {
+        /// Coalition aiming to minimize the probability.
+        coalition: Coalition,
+        /// Path formula.
+        path: PathFormula,
+    },
+    /// Zero-sum reward query (`<<C>> R{...}max/min=? [...]`, parsed and reported unsupported).
+    RewardQuery(String),
+    /// Nonzero-sum equilibrium query (`<<c1:c2>> ...`, parsed and reported unsupported).
+    NonZeroSumQuery(String),
+}
+
 /// Supported PCTL path formulas for DTMC and MDP queries.
 #[derive(Clone, Debug)]
 pub enum PathFormula {
@@ -352,6 +446,64 @@ impl std::fmt::Display for Expr {
                 then_branch,
                 else_branch,
             } => write!(f, "({} ? {} : {})", cond, then_branch, else_branch),
+            Expr::FuncCall { func, args } => {
+                write!(f, "{func}(")?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{arg}")?;
+                }
+                write!(f, ")")
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for BuiltinFunc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BuiltinFunc::Min => write!(f, "min"),
+            BuiltinFunc::Max => write!(f, "max"),
+            BuiltinFunc::Pow => write!(f, "pow"),
+            BuiltinFunc::Floor => write!(f, "floor"),
+        }
+    }
+}
+
+impl std::fmt::Display for PlayerRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PlayerRef::Name(name) => write!(f, "{name}"),
+            PlayerRef::Index(idx) => write!(f, "{idx}"),
+        }
+    }
+}
+
+impl std::fmt::Display for Coalition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Coalition::All => write!(f, "<<*>>"),
+            Coalition::Players(refs) => {
+                write!(f, "<<")?;
+                for (i, p) in refs.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ",")?;
+                    }
+                    write!(f, "{p}")?;
+                }
+                write!(f, ">>")
+            }
+            Coalition::Resolved(indices) => {
+                write!(f, "<<")?;
+                for (i, idx) in indices.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ",")?;
+                    }
+                    write!(f, "{}", idx + 1)?;
+                }
+                write!(f, ">>")
+            }
         }
     }
 }
@@ -402,6 +554,20 @@ impl std::fmt::Display for MDPProperty {
             MDPProperty::MinProbQuery(path) => write!(f, "Pmin=? [{}]", path),
             MDPProperty::MaxRewardQuery(path) => write!(f, "Rmax=? [{}]", path),
             MDPProperty::MinRewardQuery(path) => write!(f, "Rmin=? [{}]", path),
+        }
+    }
+}
+
+impl std::fmt::Display for CSGProperty {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CSGProperty::MaxProbQuery { coalition, path } => {
+                write!(f, "{coalition} Pmax=? [{path}]")
+            }
+            CSGProperty::MinProbQuery { coalition, path } => {
+                write!(f, "{coalition} Pmin=? [{path}]")
+            }
+            CSGProperty::RewardQuery(raw) | CSGProperty::NonZeroSumQuery(raw) => write!(f, "{raw}"),
         }
     }
 }

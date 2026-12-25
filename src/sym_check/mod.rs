@@ -1,4 +1,4 @@
-//! Symbolic probabilistic model checking for DTMCs and MDPs.
+//! Symbolic probabilistic model checking for DTMCs, MDPs, and CSGs.
 //!
 //! Supported path properties:
 //! - `X phi`
@@ -10,9 +10,15 @@
 //! Each checker computes an ADD mapping every reachable state to its probability,
 //! then evaluates that ADD at the unique initial state.
 
+pub mod csg;
 pub mod dtmc;
 pub mod mdp;
+pub mod minimax;
 
+pub use csg::{
+    evaluate_csg_property_add_with_config, evaluate_csg_property_at_initial_state,
+    evaluate_csg_property_at_initial_state_with_config,
+};
 pub use dtmc::{
     evaluate_property_add_with_config, evaluate_property_at_initial_state,
     evaluate_property_at_initial_state_with_config,
@@ -43,6 +49,8 @@ pub struct CheckConfig {
     pub use_restrict: bool,
     /// Verify post-solve Bellman residuals and state-partition invariants.
     pub check_invariants: bool,
+    /// Solve distinct matrix-game sub-ADD roots in parallel on Lace workers in CSG `hybridVal`.
+    pub parallel_lp: bool,
 }
 
 impl Default for CheckConfig {
@@ -50,6 +58,7 @@ impl Default for CheckConfig {
         Self {
             use_restrict: true,
             check_invariants: cfg!(debug_assertions),
+            parallel_lp: true,
         }
     }
 }

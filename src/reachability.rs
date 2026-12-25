@@ -1,14 +1,16 @@
-//! Symbolic forward-BFS reachability analysis for DTMCs and MDPs.
+//! Symbolic forward-BFS reachability analysis for DTMCs, MDPs, and CSGs.
 //!
 //! Computes the reachable current-state BDD starting from each model's unique
-//! initial state and delegates filtering and dead-end self-loop completion to
-//! [`crate::symbolic_dtmc::SymbolicDTMC::set_reachable_and_filter`] or
-//! [`crate::symbolic_mdp::SymbolicMDP::set_reachable_and_filter`].
+//! initial state and delegates filtering and dead-end completion to
+//! [`crate::symbolic_dtmc::SymbolicDTMC::set_reachable_and_filter`],
+//! [`crate::symbolic_mdp::SymbolicMDP::set_reachable_and_filter`], or
+//! [`crate::symbolic_csg::SymbolicCSG::set_reachable_and_filter`].
 
 use tracing::info;
 
 use crate::dd_manager::{BddNode, dd};
 use crate::protected_bdd;
+use crate::symbolic_csg::SymbolicCSG;
 use crate::symbolic_dtmc::SymbolicDTMC;
 use crate::symbolic_mdp::SymbolicMDP;
 use crate::symbolic_state_space::SymbolicStateSpace;
@@ -84,5 +86,26 @@ pub fn compute_reachable_and_filter_mdp(mdp: &mut SymbolicMDP) {
     info!(
         "MDP Reachability (BFS): {} iterations, reachable states: {}, valid choices: {}",
         iterations, reachable_states, valid_choices
+    );
+}
+
+/// Computes reachable states from the initial state and filters CSG transitions.
+pub fn compute_reachable_and_filter_csg(csg: &mut SymbolicCSG) {
+    let init = csg.get_init_bdd();
+    protected_bdd!(trans_01, dd::add_to_bdd(csg.transitions()));
+    protected_bdd!(
+        trans_det,
+        dd::bdd_exists_abstract(trans_01.get(), csg.all_act_var_set())
+    );
+
+    let (reachable, iterations) = compute_reachable_bfs(&csg.state, init, trans_det.get());
+    protected_bdd!(reachable_root, reachable);
+    csg.set_reachable_and_filter(reachable_root.get());
+
+    let reachable_states = csg.reachable_state_count();
+    let avail_choices = csg.available_choice_count();
+    info!(
+        "CSG Reachability (BFS): {} iterations, reachable states: {}, available (state, action) tuples: {}",
+        iterations, reachable_states, avail_choices
     );
 }

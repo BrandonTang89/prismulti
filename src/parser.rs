@@ -1,8 +1,9 @@
-//! LALRPOP-backed parsers for PRISM DTMC/MDP models and property files.
+//! LALRPOP-backed parsers for PRISM DTMC/MDP/CSG models and property files.
 //!
 //! Entry points:
 //! - [`parse_dtmc`] / [`parse_dtmc_props`] for DTMCs
 //! - [`parse_mdp`] / [`parse_mdp_props`] for MDPs
+//! - [`parse_csg`] / [`parse_csg_props`] for CSGs
 
 use anyhow::Result;
 use lalrpop_util::lalrpop_mod;
@@ -31,11 +32,22 @@ pub fn parse_mdp(input: &str) -> Result<ast::MDPAst> {
     parse_with(input, parser::MDPParser::new().parse(input))
 }
 
+/// Parse a PRISM CSG model string into the project AST.
+///
+/// On parse failure, this reports line/column-oriented diagnostics to make
+/// grammar errors easier to locate.
+pub fn parse_csg(input: &str) -> Result<ast::CSGAst> {
+    parse_with(input, parser::CSGParser::new().parse(input))
+}
+
 /// Parsed DTMC property file payload: `(const_declarations, properties)`.
 pub type ParsedDTMCProps = (Vec<(String, ast::ConstDecl)>, Vec<ast::DTMCProperty>);
 
 /// Parsed MDP property file payload: `(const_declarations, properties)`.
 pub type ParsedMDPProps = (Vec<(String, ast::ConstDecl)>, Vec<ast::MDPProperty>);
+
+/// Parsed CSG property file payload: `(const_declarations, properties)`.
+pub type ParsedCSGProps = (Vec<(String, ast::ConstDecl)>, Vec<ast::CSGProperty>);
 
 /// Parse a DTMC property file into property/query AST.
 pub fn parse_dtmc_props(input: &str) -> Result<ParsedDTMCProps> {
@@ -45,6 +57,11 @@ pub fn parse_dtmc_props(input: &str) -> Result<ParsedDTMCProps> {
 /// Parse an MDP property file into property/query AST.
 pub fn parse_mdp_props(input: &str) -> Result<ParsedMDPProps> {
     parse_with(input, parser::MDPPropsParser::new().parse(input))
+}
+
+/// Parse a CSG property file into property/query AST.
+pub fn parse_csg_props(input: &str) -> Result<ParsedCSGProps> {
+    parse_with(input, parser::CSGPropsParser::new().parse(input))
 }
 
 fn parse_with<T, Tok, Err>(

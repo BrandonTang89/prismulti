@@ -1,0 +1,21 @@
+csg
+
+player p1 m1 endplayer
+player p2 m2 endplayer
+
+const maxi = 3;
+
+module m1
+    [a] true -> true;
+endmodule
+
+module m2
+    [x] true -> true;
+    [y] true -> true;
+endmodule
+
+module monitor
+    m : [0..maxi] init 1;
+    [x] true -> (m'=((m<maxi) ? m+1 : m));
+    [y] true -> (m'=0);
+endmodule

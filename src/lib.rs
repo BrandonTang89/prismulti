@@ -18,6 +18,7 @@ pub mod dd_manager;
 pub mod parser;
 pub mod reachability;
 pub mod sym_check;
+pub mod symbolic_csg;
 pub mod symbolic_dtmc;
 pub mod symbolic_mdp;
 pub mod symbolic_state_space;

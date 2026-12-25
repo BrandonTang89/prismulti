@@ -1,27 +1,35 @@
-//! Compositional symbolic construction of DTMC and MDP decision diagrams.
+//! Compositional symbolic construction of DTMC, MDP, and CSG decision diagrams.
 //!
-//! Translates a semantically analyzed [`crate::ast::DTMCAst`] or [`crate::ast::MDPAst`]
-//! into a [`crate::symbolic_dtmc::SymbolicDTMC`] or [`crate::symbolic_mdp::SymbolicMDP`],
+//! Translates a semantically analyzed [`crate::ast::DTMCAst`], [`crate::ast::MDPAst`],
+//! or [`crate::ast::CSGAst`] into a [`crate::symbolic_dtmc::SymbolicDTMC`],
+//! [`crate::symbolic_mdp::SymbolicMDP`], or [`crate::symbolic_csg::SymbolicCSG`],
 //! allocating DD variables, building module transition ADDs, composing actions,
 //! and running reachability filtering:
 //! - [`build_symbolic_dtmc`]: builds 2D transition ADD `P(s, s')` with uniform action normalization.
 //! - [`build_symbolic_mdp`]: allocates top-level nondeterministic bits `(A_sel, A_local)` above
 //!   interleaved `(S, S')` state bits and builds the 3D transition ADD `T(s, a, s')` without
 //!   uniform normalization.
+//! - [`build_symbolic_csg`]: allocates interleaved `(S, S')` state bits ABOVE per-player action
+//!   bits `Act_0 .. Act_{n-1}`, builds synchronous module ADDs with non-player identity and
+//!   per-player idle transitions, and filters by reachability.
 
 use std::collections::{HashMap, HashSet};
 
 #[allow(unused_imports)]
 use tracing::{debug, info, trace};
 
-use crate::analyze::{BasicModelInfo, DTMCModelInfo, MDPModelInfo};
+use crate::analyze::{BasicModelInfo, CSGModelInfo, DTMCModelInfo, MDPModelInfo};
 use crate::ast::*;
-use crate::dd_manager::AddNode;
 use crate::dd_manager::dd;
-use crate::dd_manager::protected_slot::ProtectedAddSlot;
+use crate::dd_manager::protected_slot::{ProtectedAddSlot, ProtectedBddSlot};
+use crate::dd_manager::{AddNode, BddNode};
 use crate::protected_add;
 use crate::protected_bdd;
-use crate::reachability::{compute_reachable_and_filter, compute_reachable_and_filter_mdp};
+use crate::reachability::{
+    compute_reachable_and_filter, compute_reachable_and_filter_csg,
+    compute_reachable_and_filter_mdp,
+};
+use crate::symbolic_csg::SymbolicCSG;
 use crate::symbolic_dtmc::SymbolicDTMC;
 use crate::symbolic_mdp::SymbolicMDP;
 use crate::symbolic_state_space::SymbolicStateSpace;
@@ -158,6 +166,39 @@ pub fn translate_expr_in_state(
             protected_add!(else_add, translate_expr_in_state(else_branch, state, info));
             dd::add_ite(cond_add.get(), then_add.get(), else_add.get())
         }
+        Expr::FuncCall { func, args } => match func {
+            BuiltinFunc::Min => {
+                assert!(args.len() >= 2, "min requires at least 2 arguments");
+                protected_add!(acc, translate_expr_in_state(&args[0], state, info));
+                protected_add!(next_arg);
+                for arg in &args[1..] {
+                    next_arg.replace(translate_expr_in_state(arg, state, info));
+                    acc.set(dd::add_min(acc.get(), next_arg.get()));
+                }
+                acc.get()
+            }
+            BuiltinFunc::Max => {
+                assert!(args.len() >= 2, "max requires at least 2 arguments");
+                protected_add!(acc, translate_expr_in_state(&args[0], state, info));
+                protected_add!(next_arg);
+                for arg in &args[1..] {
+                    next_arg.replace(translate_expr_in_state(arg, state, info));
+                    acc.set(dd::add_max(acc.get(), next_arg.get()));
+                }
+                acc.get()
+            }
+            BuiltinFunc::Pow => {
+                assert_eq!(args.len(), 2, "pow requires 2 arguments");
+                protected_add!(base, translate_expr_in_state(&args[0], state, info));
+                protected_add!(exp, translate_expr_in_state(&args[1], state, info));
+                dd::add_pow(base.get(), exp.get())
+            }
+            BuiltinFunc::Floor => {
+                assert_eq!(args.len(), 1, "floor requires 1 argument");
+                protected_add!(val, translate_expr_in_state(&args[0], state, info));
+                dd::add_floor(val.get())
+            }
+        },
     }
 }
 
@@ -567,4 +608,381 @@ pub fn build_symbolic_mdp(ast: MDPAst, model_info: MDPModelInfo) -> SymbolicMDP 
     info!("Constructed MDP transition ADD");
     compute_reachable_and_filter_mdp(&mut mdp);
     mdp
+}
+
+/// Allocate CSG DD variables: interleaved `(curr, next)` state bits at the TOP of
+/// the DD, followed by per-player action bits `Act_0 .. Act_{n-1}` at the BOTTOM.
+fn allocate_csg_dd_vars(csg: &mut SymbolicCSG) {
+    // Allocate interleaved (curr, next) state variables FIRST so all action
+    // variables sit strictly below state variables (required by hybridVal).
+    csg.state.allocate_state_vars(&csg.ast.modules);
+
+    let num_players = csg.info.num_players();
+    let mut player_act_var_indices = Vec::with_capacity(num_players);
+    let mut player_act_var_sets = Vec::with_capacity(num_players);
+    let mut all_act_var_indices = Vec::new();
+
+    for p in 0..num_players {
+        // Player p has 1 (idle action at index 0) + explicit actions owned by p.
+        let n_p = 1 + csg.info.player_actions[p].len();
+        let num_bits = bits_needed(n_p);
+
+        let mut p_indices = Vec::with_capacity(num_bits);
+        for bit in 0..num_bits {
+            let var = csg.state.mgr.new_var();
+            csg.state
+                .dd_var_names
+                .insert(var, format!("{}_a{}", csg.info.player_names[p], bit));
+            p_indices.push(var);
+        }
+
+        let p_var_set = if p_indices.is_empty() {
+            dd::var_set_empty()
+        } else {
+            dd::var_set_from_indices(&p_indices)
+        };
+
+        all_act_var_indices.extend_from_slice(&p_indices);
+        player_act_var_indices.push(p_indices);
+        player_act_var_sets.push(p_var_set);
+    }
+
+    if let (Some(&max_state_var), Some(&min_act_var)) = (
+        csg.state
+            .curr_var_indices
+            .iter()
+            .chain(csg.state.next_var_indices.iter())
+            .max(),
+        all_act_var_indices.first(),
+    ) {
+        assert!(
+            max_state_var < min_act_var,
+            "CSG action variables must be ordered below all state variables ({} < {})",
+            max_state_var,
+            min_act_var
+        );
+    }
+
+    let all_act_var_set = if all_act_var_indices.is_empty() {
+        dd::var_set_empty()
+    } else {
+        dd::var_set_from_indices(&all_act_var_indices)
+    };
+
+    trace!(
+        "Allocated CSG action vars per player: {:?}",
+        player_act_var_indices
+    );
+
+    csg.player_act_var_indices = player_act_var_indices;
+    csg.set_player_act_var_sets(player_act_var_sets);
+    csg.all_act_var_indices = all_act_var_indices;
+    csg.set_all_act_var_set(all_act_var_set);
+}
+
+/// Builds legitimate-range BDDs for non-power-of-two bounded integer variables:
+/// returns `(all_curr_range_bdd, next_range_by_var)`.
+fn build_var_range_bdds(
+    state: &mut SymbolicStateSpace,
+    info: &BasicModelInfo,
+) -> (ProtectedBddSlot, HashMap<String, ProtectedBddSlot>) {
+    protected_bdd!(all_curr_range, dd::bdd_one());
+    let mut next_range_by_var = HashMap::new();
+
+    protected_add!(max_offset);
+    protected_add!(curr_enc);
+    protected_bdd!(curr_valid);
+    protected_add!(next_enc);
+    protected_bdd!(next_valid);
+
+    for (var_name, &(lo, hi)) in &info.var_bounds {
+        let range_size = (hi - lo + 1) as u64;
+        if range_size.is_power_of_two() {
+            continue;
+        }
+        max_offset.replace(dd::add_const((hi - lo) as f64));
+
+        let curr_nodes = state.curr_name_to_indices[var_name].clone();
+        curr_enc.replace(dd::get_encoding(&mut state.mgr, &curr_nodes));
+        curr_valid.replace(dd::add_less_or_equal(curr_enc.get(), max_offset.get()));
+        all_curr_range.set(dd::bdd_and(all_curr_range.get(), curr_valid.get()));
+
+        let next_nodes = state.next_name_to_indices[var_name].clone();
+        next_enc.replace(dd::get_encoding(&mut state.mgr, &next_nodes));
+        next_valid.replace(dd::add_less_or_equal(next_enc.get(), max_offset.get()));
+        next_range_by_var.insert(var_name.clone(), ProtectedBddSlot::new(next_valid.get()));
+    }
+
+    (
+        ProtectedBddSlot::new(all_curr_range.get()),
+        next_range_by_var,
+    )
+}
+
+/// Builds the identity BDD `(v' == v)` over all local variables owned by `module`.
+fn build_module_identity_bdd(module: &Module, state: &SymbolicStateSpace) -> BddNode {
+    protected_bdd!(ident, dd::bdd_one());
+    protected_bdd!(curr_var);
+    protected_bdd!(next_var);
+    protected_bdd!(eq);
+
+    for var_name in module.local_vars.iter().map(|v| &v.name) {
+        let curr_nodes = &state.curr_name_to_indices[var_name];
+        let next_nodes = &state.next_name_to_indices[var_name];
+        for (&curr, &next) in curr_nodes.iter().zip(next_nodes.iter()) {
+            curr_var.replace(dd::bdd_var(&state.mgr, curr));
+            next_var.replace(dd::bdd_var(&state.mgr, next));
+            eq.replace(dd::bdd_equals(curr_var.get(), next_var.get()));
+            ident.set(dd::bdd_and(ident.get(), eq.get()));
+        }
+    }
+
+    ident.get()
+}
+
+/// Encodes a CSG command's action list `[a_1, ..., a_h]` as a BDD over player action bits.
+///
+/// An empty action list `[]` (in non-player modules) encodes `bdd_one()`.
+fn encode_csg_action_list(csg: &SymbolicCSG, labels: &[String]) -> BddNode {
+    protected_bdd!(alpha, dd::bdd_one());
+    protected_bdd!(act_enc);
+
+    for act in labels {
+        let (owner, local_idx) = csg.info.action_owner_and_idx[act];
+        act_enc.replace(dd::encode_index_bdd(
+            &csg.state.mgr,
+            &csg.player_act_var_indices[owner],
+            local_idx,
+        ));
+        alpha.set(dd::bdd_and(alpha.get(), act_enc.get()));
+    }
+
+    alpha.get()
+}
+
+/// Translates one CSG probabilistic update branch under `guard_bdd`.
+///
+/// Masks probability expressions with `guard_bdd` (avoiding division-by-zero
+/// leakage outside the guard), enforces valid next-state variable ranges, and
+/// adds stutter constraints `(v' == v)` for unassigned module-local variables.
+fn translate_csg_update(
+    update: &ProbUpdate,
+    guard_bdd: BddNode,
+    module_local_vars: &[String],
+    next_range_by_var: &HashMap<String, ProtectedBddSlot>,
+    state: &mut SymbolicStateSpace,
+    info: &BasicModelInfo,
+) -> AddNode {
+    protected_add!(prob_raw, translate_expr_in_state(&update.prob, state, info));
+    protected_add!(prob, dd::add_mask(prob_raw.get(), guard_bdd));
+
+    let mut assigned_vars: HashSet<String> = HashSet::new();
+    protected_bdd!(assign_bdd, dd::bdd_one());
+    protected_add!(sym_assign);
+    protected_bdd!(sym_assign_bdd);
+
+    for assignment in &update.assignments {
+        sym_assign.replace(translate_expr_in_state(assignment, state, info));
+        sym_assign_bdd.replace(dd::add_to_bdd(sym_assign.get()));
+        assign_bdd.set(dd::bdd_and(assign_bdd.get(), sym_assign_bdd.get()));
+
+        if let Some(target) = get_assign_target(assignment) {
+            assigned_vars.insert(target.to_string());
+            if let Some(range_bdd) = next_range_by_var.get(target) {
+                assign_bdd.set(dd::bdd_and(assign_bdd.get(), range_bdd.get()));
+            }
+        }
+    }
+
+    protected_bdd!(curr_var);
+    protected_bdd!(next_var);
+    protected_bdd!(eq);
+    for var_name in module_local_vars {
+        if assigned_vars.contains(var_name) {
+            continue;
+        }
+        let curr_nodes = state.curr_name_to_indices[var_name].clone();
+        let next_nodes = state.next_name_to_indices[var_name].clone();
+        for (curr, next) in curr_nodes.into_iter().zip(next_nodes) {
+            curr_var.replace(dd::bdd_var(&state.mgr, curr));
+            next_var.replace(dd::bdd_var(&state.mgr, next));
+            eq.replace(dd::bdd_equals(curr_var.get(), next_var.get()));
+            assign_bdd.set(dd::bdd_and(assign_bdd.get(), eq.get()));
+        }
+    }
+
+    protected_add!(assign_add, dd::bdd_to_add(assign_bdd.get()));
+    dd::add_times(prob.get(), assign_add.get())
+}
+
+/// Translates one CSG command, returning `(guard_bdd, active_bdd, kappa_add)`.
+fn translate_csg_command(
+    csg: &mut SymbolicCSG,
+    cmd: &Command,
+    module_local_vars: &[String],
+    all_curr_range: BddNode,
+    next_range_by_var: &HashMap<String, ProtectedBddSlot>,
+) -> (ProtectedBddSlot, ProtectedBddSlot, ProtectedAddSlot) {
+    protected_add!(
+        raw_guard_add,
+        translate_expr_in_state(&cmd.guard, &mut csg.state, &csg.info)
+    );
+    protected_bdd!(raw_guard_bdd, dd::add_to_bdd(raw_guard_add.get()));
+    protected_bdd!(guard_bdd, dd::bdd_and(raw_guard_bdd.get(), all_curr_range));
+
+    // Skip dead commands whose guards never hold on any legitimate state
+    // (e.g., high backoff stages in parameterized models like `aloha_backoff3`).
+    if guard_bdd.get() == dd::bdd_zero() {
+        return (
+            ProtectedBddSlot::new(dd::bdd_zero()),
+            ProtectedBddSlot::new(dd::bdd_zero()),
+            ProtectedAddSlot::new(dd::add_zero()),
+        );
+    }
+
+    protected_bdd!(alpha_bdd, encode_csg_action_list(csg, &cmd.labels));
+    protected_bdd!(active_bdd, dd::bdd_and(alpha_bdd.get(), guard_bdd.get()));
+
+    protected_add!(updates_sum, dd::add_zero());
+    protected_add!(sym_update);
+    for update in &cmd.updates {
+        sym_update.replace(translate_csg_update(
+            update,
+            guard_bdd.get(),
+            module_local_vars,
+            next_range_by_var,
+            &mut csg.state,
+            &csg.info,
+        ));
+        updates_sum.set(dd::add_plus(updates_sum.get(), sym_update.get()));
+    }
+
+    let kappa = dd::add_mask(updates_sum.get(), active_bdd.get());
+    (
+        ProtectedBddSlot::new(guard_bdd.get()),
+        ProtectedBddSlot::new(active_bdd.get()),
+        ProtectedAddSlot::new(kappa),
+    )
+}
+
+/// Builds the global synchronous CSG transition ADD `T(s, a_1, ..., a_n, s')`
+/// with non-player identity fallbacks and per-player idle transitions.
+fn translate_csg(csg: &mut SymbolicCSG) {
+    let modules = csg.ast.modules.clone();
+    let (all_curr_range, next_range_by_var) = build_var_range_bdds(&mut csg.state, &csg.info);
+
+    let num_players = csg.info.num_players();
+    protected_add!(t_non_player, dd::add_const(1.0));
+    let mut player_theta: Vec<ProtectedAddSlot> = (0..num_players)
+        .map(|_| ProtectedAddSlot::new(dd::add_const(1.0)))
+        .collect();
+    let mut player_ident: Vec<ProtectedBddSlot> = (0..num_players)
+        .map(|_| ProtectedBddSlot::new(dd::bdd_one()))
+        .collect();
+    let mut player_mod_avails: HashMap<String, HashMap<String, ProtectedBddSlot>> = HashMap::new();
+
+    protected_bdd!(ident_bdd);
+    protected_add!(theta);
+    protected_bdd!(covered);
+    protected_bdd!(not_covered);
+    protected_bdd!(id_cond);
+    protected_add!(kappa_id);
+    protected_add!(mod_trans);
+
+    for module in &modules {
+        let owner = csg.info.player_of_module.get(&module.name).copied();
+        let module_local_vars: Vec<String> =
+            module.local_vars.iter().map(|v| v.name.clone()).collect();
+
+        ident_bdd.replace(build_module_identity_bdd(module, &csg.state));
+        theta.replace(dd::add_zero());
+        covered.replace(dd::bdd_zero());
+        let mut mod_avails: HashMap<String, ProtectedBddSlot> = HashMap::new();
+
+        for cmd in &module.commands {
+            let (cmd_guard, cmd_active, cmd_kappa) = translate_csg_command(
+                csg,
+                cmd,
+                &module_local_vars,
+                all_curr_range.get(),
+                &next_range_by_var,
+            );
+            theta.set(dd::add_plus(theta.get(), cmd_kappa.get()));
+
+            if owner.is_none() {
+                covered.set(dd::bdd_or(covered.get(), cmd_active.get()));
+            } else {
+                let primary_act = &cmd.labels[0];
+                if let Some(existing) = mod_avails.get_mut(primary_act) {
+                    existing.set(dd::bdd_or(existing.get(), cmd_guard.get()));
+                } else {
+                    mod_avails.insert(primary_act.clone(), cmd_guard);
+                }
+            }
+        }
+
+        if let Some(p) = owner {
+            let new_theta = dd::add_times(player_theta[p].get(), theta.get());
+            player_theta[p].set(new_theta);
+            let new_ident = dd::bdd_and(player_ident[p].get(), ident_bdd.get());
+            player_ident[p].set(new_ident);
+            player_mod_avails.insert(module.name.clone(), mod_avails);
+        } else {
+            not_covered.replace(dd::bdd_not(covered.get()));
+            id_cond.replace(dd::bdd_and(not_covered.get(), ident_bdd.get()));
+            kappa_id.replace(dd::bdd_to_add(id_cond.get()));
+            mod_trans.replace(dd::add_plus(theta.get(), kappa_id.get()));
+            t_non_player.set(dd::add_times(t_non_player.get(), mod_trans.get()));
+        }
+    }
+
+    protected_add!(transitions, t_non_player.get());
+    protected_bdd!(stuck_p);
+    protected_bdd!(act_avail_all);
+    protected_bdd!(not_avail);
+    protected_bdd!(idle_alpha);
+    protected_bdd!(idle_bdd);
+    protected_add!(idle_add);
+    protected_add!(t_p);
+
+    for p in 0..num_players {
+        // Stuck_p = AND_{a in A_p \ {idle}} !(AND_{M in Modules_p} Available_{p, a}^M)
+        stuck_p.replace(dd::bdd_one());
+        for act_name in &csg.info.player_actions[p] {
+            act_avail_all.replace(dd::bdd_one());
+            for mod_name in &csg.info.player_modules[p] {
+                let mod_avail = player_mod_avails
+                    .get(mod_name)
+                    .and_then(|m| m.get(act_name))
+                    .map(ProtectedBddSlot::get)
+                    .unwrap_or_else(dd::bdd_zero);
+                act_avail_all.set(dd::bdd_and(act_avail_all.get(), mod_avail));
+            }
+            not_avail.replace(dd::bdd_not(act_avail_all.get()));
+            stuck_p.set(dd::bdd_and(stuck_p.get(), not_avail.get()));
+        }
+
+        idle_alpha.replace(dd::encode_index_bdd(
+            &csg.state.mgr,
+            &csg.player_act_var_indices[p],
+            0,
+        ));
+        idle_bdd.replace(dd::bdd_and(stuck_p.get(), idle_alpha.get()));
+        idle_bdd.set(dd::bdd_and(idle_bdd.get(), player_ident[p].get()));
+        idle_add.replace(dd::bdd_to_add(idle_bdd.get()));
+        t_p.replace(dd::add_plus(player_theta[p].get(), idle_add.get()));
+        transitions.set(dd::add_times(transitions.get(), t_p.get()));
+    }
+
+    csg.set_transitions(transitions.get());
+}
+
+/// Top-level symbolic CSG construction pipeline.
+pub fn build_symbolic_csg(ast: CSGAst, model_info: CSGModelInfo) -> SymbolicCSG {
+    let mut csg = SymbolicCSG::new(ast, model_info);
+    allocate_csg_dd_vars(&mut csg);
+    translate_csg(&mut csg);
+    info!("Constructed CSG transition ADD");
+    compute_reachable_and_filter_csg(&mut csg);
+    csg
 }

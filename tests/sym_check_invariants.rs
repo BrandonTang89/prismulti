@@ -1,14 +1,18 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
-use prismulti::analyze::{analyse_dtmc, analyse_mdp};
-use prismulti::ast::{MDPProperty, PathFormula};
-use prismulti::constr_symbolic::{build_symbolic_dtmc, build_symbolic_mdp};
+use prismulti::analyze::{analyse_csg, analyse_dtmc, analyse_mdp};
+use prismulti::ast::{CSGProperty, Coalition, MDPProperty, PathFormula};
+use prismulti::constr_symbolic::{build_symbolic_csg, build_symbolic_dtmc, build_symbolic_mdp};
 use prismulti::dd_manager::{AddNode, BddNode, dd};
-use prismulti::parser::{parse_dtmc, parse_dtmc_props, parse_mdp, parse_mdp_props};
-use prismulti::sym_check::{
-    CheckConfig, evaluate_mdp_property_add_with_config, evaluate_property_add_with_config,
+use prismulti::parser::{
+    parse_csg, parse_csg_props, parse_dtmc, parse_dtmc_props, parse_mdp, parse_mdp_props,
 };
+use prismulti::sym_check::{
+    CheckConfig, evaluate_csg_property_add_with_config, evaluate_mdp_property_add_with_config,
+    evaluate_property_add_with_config,
+};
+use prismulti::symbolic_csg::SymbolicCSG;
 use prismulti::symbolic_dtmc::SymbolicDTMC;
 use prismulti::symbolic_mdp::SymbolicMDP;
 use prismulti::{protected_add, protected_bdd};
@@ -78,10 +82,12 @@ fn assert_dtmc_restrict_equivalence(model_path: &str, prop_path: &str, consts: &
     let on = CheckConfig {
         use_restrict: true,
         check_invariants: true,
+        parallel_lp: true,
     };
     let off = CheckConfig {
         use_restrict: false,
         check_invariants: true,
+        parallel_lp: true,
     };
     let tol = ADD_EQUIV_TOL_MULTIPLIER * dd::epsilon();
     let reachable = dtmc.get_reachable_bdd();
@@ -119,10 +125,12 @@ fn assert_mdp_restrict_equivalence(model_path: &str, prop_path: &str, consts: &[
     let on = CheckConfig {
         use_restrict: true,
         check_invariants: true,
+        parallel_lp: true,
     };
     let off = CheckConfig {
         use_restrict: false,
         check_invariants: true,
+        parallel_lp: true,
     };
     let tol = ADD_EQUIV_TOL_MULTIPLIER * dd::epsilon();
     let reachable = mdp.get_reachable_bdd();
@@ -234,6 +242,7 @@ fn mdp_pmin_le_pmax_on_all_reachable_states() {
     let cfg = CheckConfig {
         use_restrict: true,
         check_invariants: true,
+        parallel_lp: true,
     };
     let reachable = mdp.get_reachable_bdd();
     let props = mdp.ast.properties.clone();
@@ -273,6 +282,225 @@ fn mdp_pmin_le_pmax_on_all_reachable_states() {
             reachable_violating.get(),
             dd::bdd_zero(),
             "Found reachable state where Pmin > Pmax for {path}"
+        );
+    }
+}
+
+fn build_csg(model_path: &str, prop_path: &str, consts: &[(&str, &str)]) -> Result<SymbolicCSG> {
+    let model_str = std::fs::read_to_string(model_path)?;
+    let prop_str = std::fs::read_to_string(prop_path)?;
+
+    let mut ast = parse_csg(&model_str)?;
+    let (mut prop_constants, mut properties) = parse_csg_props(&prop_str)?;
+    ast.constants.append(&mut prop_constants);
+    ast.properties.append(&mut properties);
+
+    let const_overrides: HashMap<String, String> = consts
+        .iter()
+        .map(|&(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let info = analyse_csg(&mut ast, &const_overrides)?;
+    Ok(build_symbolic_csg(ast, info))
+}
+
+fn assert_csg_restrict_and_parallel_equivalence(
+    model_path: &str,
+    prop_path: &str,
+    consts: &[(&str, &str)],
+) {
+    let mut csg = build_csg(model_path, prop_path, consts)
+        .unwrap_or_else(|e| panic!("Failed to build CSG {model_path}: {e}"));
+
+    let default_cfg = CheckConfig {
+        use_restrict: true,
+        check_invariants: true,
+        parallel_lp: true,
+    };
+    let no_restrict_cfg = CheckConfig {
+        use_restrict: false,
+        check_invariants: true,
+        parallel_lp: true,
+    };
+    let seq_lp_cfg = CheckConfig {
+        use_restrict: true,
+        check_invariants: true,
+        parallel_lp: false,
+    };
+
+    let tol = ADD_EQUIV_TOL_MULTIPLIER * dd::epsilon();
+    let reachable = csg.get_reachable_bdd();
+    let props = csg.ast.properties.clone();
+
+    for (idx, prop) in props.iter().enumerate() {
+        let ctx = format!("{model_path} prop #{} ({prop})", idx + 1);
+        let Some(raw_default) = evaluate_csg_property_add_with_config(&mut csg, prop, default_cfg)
+            .unwrap_or_else(|e| panic!("{ctx} (default) failed: {e}"))
+        else {
+            continue;
+        };
+        protected_add!(add_default, raw_default);
+
+        let raw_no_restrict =
+            evaluate_csg_property_add_with_config(&mut csg, prop, no_restrict_cfg)
+                .unwrap_or_else(|e| panic!("{ctx} (restrict=off) failed: {e}"))
+                .expect("default returned Some so restrict=off must too");
+        protected_add!(add_no_restrict, raw_no_restrict);
+
+        let raw_seq_lp = evaluate_csg_property_add_with_config(&mut csg, prop, seq_lp_cfg)
+            .unwrap_or_else(|e| panic!("{ctx} (parallel_lp=off) failed: {e}"))
+            .expect("default returned Some so parallel_lp=off must too");
+        protected_add!(add_seq_lp, raw_seq_lp);
+
+        protected_add!(masked_default, dd::add_mask(add_default.get(), reachable));
+        protected_add!(
+            masked_no_restrict,
+            dd::add_mask(add_no_restrict.get(), reachable)
+        );
+        protected_add!(masked_seq_lp, dd::add_mask(add_seq_lp.get(), reachable));
+
+        assert!(
+            dd::add_equal_sup_norm(masked_default.get(), masked_no_restrict.get(), tol),
+            "{ctx}: CSG probability ADD mismatch between use_restrict=true and false (tol={tol})"
+        );
+        assert!(
+            dd::add_equal_sup_norm(masked_default.get(), masked_seq_lp.get(), tol),
+            "{ctx}: CSG probability ADD mismatch between parallel_lp=true and false (tol={tol})"
+        );
+        assert_probabilities_in_unit_interval(masked_default.get(), reachable, &ctx);
+    }
+}
+
+#[test]
+fn csg_restrict_and_parallel_lp_full_add_equivalence() {
+    assert_csg_restrict_and_parallel_equivalence(
+        "tests/csg/csg_three_player.prism",
+        "tests/csg/csg_three_player.prop",
+        &[],
+    );
+    assert_csg_restrict_and_parallel_equivalence(
+        "tests/csg/rps2.prism",
+        "tests/csg/rps2.prop",
+        &[("k", "1")],
+    );
+    assert_csg_restrict_and_parallel_equivalence(
+        "tests/csg/rps2_rounds.prism",
+        "tests/csg/rps2_rounds.prop",
+        &[("k", "3")],
+    );
+    assert_csg_restrict_and_parallel_equivalence(
+        "tests/csg/jamming4.prism",
+        "tests/csg/jamming.prop",
+        &[("slots", "2")],
+    );
+    assert_csg_restrict_and_parallel_equivalence(
+        "tests/csg/robot_coordination2.prism",
+        "tests/csg/robot_coordination2.prop",
+        &[("l", "3"), ("q", "0.1"), ("k", "4")],
+    );
+    assert_csg_restrict_and_parallel_equivalence(
+        "tests/csg/aloha_backoff2.prism",
+        "tests/csg/aloha_backoff2.prop",
+        &[("bcmax", "1"), ("D", "2"), ("q", "0.8")],
+    );
+}
+
+#[test]
+fn csg_zero_sum_duality_and_coalition_monotonicity() {
+    let mut csg = build_csg("tests/csg/rps2.prism", "tests/csg/rps2.prop", &[("k", "1")])
+        .expect("Failed to build rps2 CSG");
+    let cfg = CheckConfig {
+        use_restrict: true,
+        check_invariants: true,
+        parallel_lp: true,
+    };
+    let tol = ADD_EQUIV_TOL_MULTIPLIER * dd::epsilon();
+    let reachable = csg.get_reachable_bdd();
+    let props = csg.ast.properties.clone();
+
+    for prop in &props {
+        let path = match prop {
+            CSGProperty::MaxProbQuery { path, .. } | CSGProperty::MinProbQuery { path, .. }
+                if matches!(path, PathFormula::Until { .. } | PathFormula::Next(_)) =>
+            {
+                path.clone()
+            }
+            _ => continue,
+        };
+
+        // 1. Zero-sum duality: <<p1>> Pmin=? [psi] == <<p2>> Pmax=? [psi] across all reachable states.
+        let p1_min = CSGProperty::MinProbQuery {
+            coalition: Coalition::Resolved(vec![0]),
+            path: path.clone(),
+        };
+        let p2_max = CSGProperty::MaxProbQuery {
+            coalition: Coalition::Resolved(vec![1]),
+            path: path.clone(),
+        };
+        protected_add!(
+            p1_min_add,
+            evaluate_csg_property_add_with_config(&mut csg, &p1_min, cfg)
+                .expect("p1 min")
+                .expect("ADD")
+        );
+        protected_add!(
+            p2_max_add,
+            evaluate_csg_property_add_with_config(&mut csg, &p2_max, cfg)
+                .expect("p2 max")
+                .expect("ADD")
+        );
+        protected_add!(m1, dd::add_mask(p1_min_add.get(), reachable));
+        protected_add!(m2, dd::add_mask(p2_max_add.get(), reachable));
+        assert!(
+            dd::add_equal_sup_norm(m1.get(), m2.get(), tol),
+            "Zero-sum duality violated on rps2 for {path}"
+        );
+
+        // 2. Coalition monotonicity: <<>> Pmax <= <<p1>> Pmax <= <<p1,p2>> Pmax on all reachable states.
+        let empty_max = CSGProperty::MaxProbQuery {
+            coalition: Coalition::Resolved(vec![]),
+            path: path.clone(),
+        };
+        let p1_max = CSGProperty::MaxProbQuery {
+            coalition: Coalition::Resolved(vec![0]),
+            path: path.clone(),
+        };
+        let all_max = CSGProperty::MaxProbQuery {
+            coalition: Coalition::Resolved(vec![0, 1]),
+            path: path.clone(),
+        };
+        protected_add!(
+            empty_add,
+            evaluate_csg_property_add_with_config(&mut csg, &empty_max, cfg)
+                .expect("empty max")
+                .expect("ADD")
+        );
+        protected_add!(
+            p1_add,
+            evaluate_csg_property_add_with_config(&mut csg, &p1_max, cfg)
+                .expect("p1 max")
+                .expect("ADD")
+        );
+        protected_add!(
+            all_add,
+            evaluate_csg_property_add_with_config(&mut csg, &all_max, cfg)
+                .expect("all max")
+                .expect("ADD")
+        );
+
+        protected_bdd!(bad_low, dd::add_greater_than(empty_add.get(), p1_add.get()));
+        protected_bdd!(bad_low_r, dd::bdd_and(reachable, bad_low.get()));
+        assert_eq!(
+            bad_low_r.get(),
+            dd::bdd_zero(),
+            "Coalition monotonicity <<>> <= <<p1>> violated for {path}"
+        );
+
+        protected_bdd!(bad_high, dd::add_greater_than(p1_add.get(), all_add.get()));
+        protected_bdd!(bad_high_r, dd::bdd_and(reachable, bad_high.get()));
+        assert_eq!(
+            bad_high_r.get(),
+            dd::bdd_zero(),
+            "Coalition monotonicity <<p1>> <= <<*>> violated for {path}"
         );
     }
 }

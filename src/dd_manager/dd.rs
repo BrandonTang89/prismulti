@@ -3,9 +3,13 @@
 //! Callers are responsible for protecting argument nodes and rooting returned
 //! nodes across subsequent Sylvan calls (see crate-level DD usage notes).
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
 use std::fs::File;
 use std::io::{self, Write};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 use sylvan_sys_prismulti::bdd::Sylvan_restrict;
 use sylvan_sys_prismulti::{BDD, MTBDD, SYLVAN_FALSE, SYLVAN_INVALID, SYLVAN_TRUE};
@@ -14,17 +18,18 @@ use sylvan_sys_prismulti::{
         Sylvan_and, Sylvan_and_exists, Sylvan_compose, Sylvan_equiv, Sylvan_exists, Sylvan_not,
         Sylvan_or, Sylvan_xor,
     },
-    lace::{Task, WorkerP},
+    lace::{Lace_parallel_for, Task, WorkerP},
     mtbdd::{
-        MTBDD_APPLY_OP, Sylvan_high, Sylvan_ithvar, Sylvan_low, Sylvan_map_add, Sylvan_map_empty,
-        Sylvan_mtbdd_abstract_max, Sylvan_mtbdd_abstract_min, Sylvan_mtbdd_abstract_plus,
-        Sylvan_mtbdd_and_abstract_plus, Sylvan_mtbdd_apply, Sylvan_mtbdd_applyp, Sylvan_mtbdd_comp,
-        Sylvan_mtbdd_compose, Sylvan_mtbdd_double, Sylvan_mtbdd_equal_norm_d,
-        Sylvan_mtbdd_getdouble, Sylvan_mtbdd_hascomp, Sylvan_mtbdd_isleaf, Sylvan_mtbdd_ite,
-        Sylvan_mtbdd_ithvar, Sylvan_mtbdd_minus, Sylvan_mtbdd_nodecount, Sylvan_mtbdd_plus,
+        MTBDD_APPLY_OP, MTBDD_UAPPLY_OP, Sylvan_high, Sylvan_ithvar, Sylvan_low, Sylvan_map_add,
+        Sylvan_map_empty, Sylvan_mtbdd_abstract_max, Sylvan_mtbdd_abstract_min,
+        Sylvan_mtbdd_abstract_plus, Sylvan_mtbdd_and_abstract_plus, Sylvan_mtbdd_apply,
+        Sylvan_mtbdd_applyp, Sylvan_mtbdd_comp, Sylvan_mtbdd_compose, Sylvan_mtbdd_double,
+        Sylvan_mtbdd_equal_norm_d, Sylvan_mtbdd_getdouble, Sylvan_mtbdd_hascomp,
+        Sylvan_mtbdd_isleaf, Sylvan_mtbdd_ite, Sylvan_mtbdd_ithvar, Sylvan_mtbdd_max,
+        Sylvan_mtbdd_min, Sylvan_mtbdd_minus, Sylvan_mtbdd_nodecount, Sylvan_mtbdd_plus,
         Sylvan_mtbdd_refs_pop, Sylvan_mtbdd_refs_push, Sylvan_mtbdd_satcount,
-        Sylvan_mtbdd_strict_threshold_double, Sylvan_mtbdd_times, Sylvan_set_add, Sylvan_set_empty,
-        Sylvan_var,
+        Sylvan_mtbdd_strict_threshold_double, Sylvan_mtbdd_times, Sylvan_mtbdd_uapply,
+        Sylvan_set_add, Sylvan_set_empty, Sylvan_var,
     },
 };
 
@@ -74,10 +79,78 @@ extern "C" fn mtbdd_divide_op(
         if Sylvan_mtbdd_isleaf(lhs) != 0 && Sylvan_mtbdd_isleaf(rhs) != 0 {
             let lv = leaf_to_f64(lhs);
             let rv = leaf_to_f64(rhs);
+            if lv == 0.0 && rv == 0.0 {
+                return Sylvan_mtbdd_double(0.0);
+            }
             return Sylvan_mtbdd_double(lv / rv);
         }
         SYLVAN_INVALID
     }
+}
+
+extern "C" fn mtbdd_pow_op(_w: *mut WorkerP, _t: *mut Task, a: *mut MTBDD, b: *mut MTBDD) -> MTBDD {
+    unsafe {
+        let lhs = *a;
+        let rhs = *b;
+        if Sylvan_mtbdd_isleaf(lhs) != 0 && Sylvan_mtbdd_isleaf(rhs) != 0 {
+            let lv = leaf_to_f64(lhs);
+            let rv = leaf_to_f64(rhs);
+            return Sylvan_mtbdd_double(lv.powf(rv));
+        }
+        SYLVAN_INVALID
+    }
+}
+
+extern "C" fn mtbdd_floor_uop(_w: *mut WorkerP, _t: *mut Task, a: MTBDD, _param: usize) -> MTBDD {
+    unsafe {
+        if Sylvan_mtbdd_isleaf(a) != 0 {
+            return Sylvan_mtbdd_double(leaf_to_f64(a).floor());
+        }
+        SYLVAN_INVALID
+    }
+}
+
+struct SubstituteCtx {
+    sentinel: MTBDD,
+    first_act_var: BDDVAR,
+    replacements: *const HashMap<AddNode, f64>,
+}
+
+static SUBSTITUTE_CTX: AtomicPtr<SubstituteCtx> = AtomicPtr::new(std::ptr::null_mut());
+static SUBSTITUTE_EPOCH: AtomicUsize = AtomicUsize::new(1);
+
+struct ResetSubstituteCtxGuard;
+impl Drop for ResetSubstituteCtxGuard {
+    fn drop(&mut self) {
+        SUBSTITUTE_CTX.store(std::ptr::null_mut(), Ordering::Release);
+    }
+}
+
+extern "C" fn mtbdd_substitute_uop(
+    _w: *mut WorkerP,
+    _t: *mut Task,
+    u: MTBDD,
+    _param: usize,
+) -> MTBDD {
+    let ctx_ptr = SUBSTITUTE_CTX.load(Ordering::Acquire);
+    debug_assert!(!ctx_ptr.is_null());
+    let ctx = unsafe { &*ctx_ptr };
+    if u == ctx.sentinel {
+        return unsafe { Sylvan_mtbdd_double(0.0) };
+    }
+    if unsafe { Sylvan_mtbdd_isleaf(u) != 0 } {
+        return u;
+    }
+    debug_assert!(!is_complemented(u));
+    let var = unsafe { Sylvan_var(u) };
+    if var >= ctx.first_act_var {
+        let map = unsafe { &*ctx.replacements };
+        let val = *map
+            .get(&AddNode(u))
+            .expect("action-subtree root missing from substitution map");
+        return unsafe { Sylvan_mtbdd_double(val) };
+    }
+    SYLVAN_INVALID
 }
 
 /// Executes `f` on a Lace worker thread so any internal Sylvan `mtbdd_refs_push`
@@ -406,6 +479,12 @@ pub fn bdd_or(a: BddNode, b: BddNode) -> BddNode {
     BddNode(must_node(unsafe { Sylvan_or(a.0, b.0) }, "Sylvan_or"))
 }
 
+/// Computes Boolean implication (`a => b`, i.e., `!a | b`).
+pub fn bdd_implies(a: BddNode, b: BddNode) -> BddNode {
+    protected_bdd!(not_a, bdd_not(a));
+    bdd_or(not_a.get(), b)
+}
+
 /// Existentially abstracts all variables in `vars` from `a`.
 pub fn bdd_exists_abstract(a: BddNode, vars: VarSet) -> BddNode {
     BddNode(must_node(
@@ -414,12 +493,28 @@ pub fn bdd_exists_abstract(a: BddNode, vars: VarSet) -> BddNode {
     ))
 }
 
+/// Universally abstracts all variables in `vars` from `a` (`!Exists vars. !a`).
+pub fn bdd_forall_abstract(a: BddNode, vars: VarSet) -> BddNode {
+    protected_bdd!(not_a, bdd_not(a));
+    protected_bdd!(ex, bdd_exists_abstract(not_a.get(), vars));
+    bdd_not(ex.get())
+}
+
 /// Computes `(f AND g)` and then existentially abstracts `vars`.
 pub fn bdd_and_then_existsabs(f: BddNode, g: BddNode, vars: VarSet) -> BddNode {
     BddNode(must_node(
         unsafe { Sylvan_and_exists(f.0, g.0, vars.0) },
         "Sylvan_and_exists",
     ))
+}
+
+/// Computes `ForAll vars. (a => b)` via fused `!(Exists vars. (a & !b))`.
+///
+/// Works identically when `vars` is empty (`a => b`).
+pub fn bdd_implies_then_forallabs(a: BddNode, b: BddNode, vars: VarSet) -> BddNode {
+    protected_bdd!(not_b, bdd_not(b));
+    protected_bdd!(counterexample, bdd_and_then_existsabs(a, not_b.get(), vars));
+    bdd_not(counterexample.get())
 }
 
 /// Renames variables in a BDD according to `swap_map`.
@@ -488,14 +583,268 @@ pub fn add_times(a: AddNode, b: AddNode) -> AddNode {
     ))
 }
 
-/// Pointwise division of two ADDs.
+/// Pointwise division of two ADDs (`0.0 / 0.0 == 0.0`).
 ///
 /// Division is implemented via a custom Sylvan `apply` callback.
 pub fn add_divide(a: AddNode, b: AddNode) -> AddNode {
     let op: MTBDD_APPLY_OP = mtbdd_divide_op;
     AddNode(must_node(
-        unsafe { sylvan_sys_prismulti::mtbdd::Sylvan_mtbdd_apply(a.0, b.0, op) },
+        unsafe { Sylvan_mtbdd_apply(a.0, b.0, op) },
         "Sylvan_mtbdd_apply(divide)",
+    ))
+}
+
+/// Pointwise minimum of two ADDs.
+pub fn add_min(a: AddNode, b: AddNode) -> AddNode {
+    AddNode(must_node(
+        unsafe { Sylvan_mtbdd_min(a.0, b.0) },
+        "Sylvan_mtbdd_min",
+    ))
+}
+
+/// Pointwise maximum of two ADDs.
+pub fn add_max(a: AddNode, b: AddNode) -> AddNode {
+    AddNode(must_node(
+        unsafe { Sylvan_mtbdd_max(a.0, b.0) },
+        "Sylvan_mtbdd_max",
+    ))
+}
+
+/// Pointwise exponentiation `a.powf(b)` of two ADDs.
+pub fn add_pow(a: AddNode, b: AddNode) -> AddNode {
+    let op: MTBDD_APPLY_OP = mtbdd_pow_op;
+    AddNode(must_node(
+        unsafe { Sylvan_mtbdd_apply(a.0, b.0, op) },
+        "Sylvan_mtbdd_apply(pow)",
+    ))
+}
+
+/// Pointwise `floor(a)` of an ADD via Lace-parallel `Sylvan_mtbdd_uapply`.
+pub fn add_floor(a: AddNode) -> AddNode {
+    let op: MTBDD_UAPPLY_OP = mtbdd_floor_uop;
+    AddNode(must_node(
+        unsafe { Sylvan_mtbdd_uapply(a.0, op, 0) },
+        "Sylvan_mtbdd_uapply(floor)",
+    ))
+}
+
+/// Executes `f(i)` for `i in 0..len` in parallel on Lace's work-stealing worker pool.
+///
+/// `f` must not call Sylvan allocating operations (read-only DD lookups and pure
+/// Rust computation such as LP solving are safe). Any Rust panic inside `f` is
+/// caught before crossing the C boundary and re-raised on the calling thread.
+pub fn lace_parallel_for<F>(len: usize, grain: usize, f: F)
+where
+    F: Fn(usize) + Sync,
+{
+    if len == 0 {
+        return;
+    }
+    let grain = grain.max(1);
+    if len <= grain {
+        for i in 0..len {
+            f(i);
+        }
+        return;
+    }
+
+    struct ParForCtx<'a, F: Fn(usize) + Sync> {
+        f: &'a F,
+        panic_payload: Mutex<Option<Box<dyn Any + Send>>>,
+        panicked: AtomicBool,
+    }
+
+    extern "C" fn trampoline<F: Fn(usize) + Sync>(index: usize, ctx: *const c_void) {
+        let ctx = unsafe { &*(ctx as *const ParForCtx<'_, F>) };
+        if ctx.panicked.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (ctx.f)(index);
+        })) {
+            ctx.panicked.store(true, Ordering::Relaxed);
+            let mut slot = ctx.panic_payload.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(payload);
+            }
+        }
+    }
+
+    let ctx = ParForCtx {
+        f: &f,
+        panic_payload: Mutex::new(None),
+        panicked: AtomicBool::new(false),
+    };
+    unsafe {
+        Lace_parallel_for(
+            0,
+            len,
+            grain,
+            trampoline::<F>,
+            (&ctx as *const ParForCtx<'_, F>) as *const c_void,
+        );
+    }
+    if let Some(payload) = ctx
+        .panic_payload
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+    {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+/// Finds all unique sub-ADD roots whose top variable index is `>= first_act_var`.
+///
+/// Requires state variables to be ordered strictly above action variables
+/// (`state_var < first_act_var`).
+pub fn add_find_action_roots(root: AddNode, first_act_var: BDDVAR) -> Vec<AddNode> {
+    let mut visited: HashSet<MTBDD> = HashSet::new();
+    let mut roots: Vec<AddNode> = Vec::new();
+    let mut stack = vec![regular_node(root.0)];
+
+    while let Some(node) = stack.pop() {
+        if is_constant(node) || !visited.insert(node) {
+            continue;
+        }
+        let var = read_var_index(node);
+        if var >= first_act_var {
+            roots.push(AddNode(node));
+        } else {
+            stack.push(regular_node(read_then(node)));
+            stack.push(regular_node(read_else(node)));
+        }
+    }
+
+    roots
+}
+
+/// Extracts all non-sentinel `(action_bitmask, payoff)` entries from an action sub-ADD.
+///
+/// `all_act_vars` must be sorted in strictly increasing DD variable order, and
+/// `act_root` may only reference variables in `all_act_vars`. Bit `n - 1 - pos`
+/// of the returned `u128` mask corresponds to `all_act_vars[pos]`.
+///
+/// Performs only read-only Sylvan unique-table lookups (no allocations or GC),
+/// so it is safe to call concurrently from Lace worker threads.
+pub fn add_extract_action_entries(
+    act_root: AddNode,
+    all_act_vars: &[BDDVAR],
+    sentinel: AddNode,
+    out: &mut Vec<(u128, f64)>,
+) {
+    let num_vars = all_act_vars.len();
+    assert!(
+        num_vars <= 128,
+        "CSG hybrid solver supports at most 128 action DD variables (got {num_vars})"
+    );
+    out.clear();
+
+    fn rec(
+        node: MTBDD,
+        all_act_vars: &[BDDVAR],
+        num_vars: usize,
+        var_pos: usize,
+        mask: u128,
+        sentinel: MTBDD,
+        out: &mut Vec<(u128, f64)>,
+    ) {
+        if node == sentinel {
+            return;
+        }
+        if var_pos == num_vars {
+            debug_assert!(is_constant(node));
+            out.push((mask, leaf_to_f64(node)));
+            return;
+        }
+        let bit = 1u128 << (num_vars - 1 - var_pos);
+        if !is_constant(node) {
+            let node_var = read_var_index(node);
+            debug_assert!(
+                node_var >= all_act_vars[var_pos],
+                "action sub-ADD variable {node_var} out of order relative to {}",
+                all_act_vars[var_pos]
+            );
+            if node_var == all_act_vars[var_pos] {
+                rec(
+                    regular_node(read_else(node)),
+                    all_act_vars,
+                    num_vars,
+                    var_pos + 1,
+                    mask,
+                    sentinel,
+                    out,
+                );
+                rec(
+                    regular_node(read_then(node)),
+                    all_act_vars,
+                    num_vars,
+                    var_pos + 1,
+                    mask | bit,
+                    sentinel,
+                    out,
+                );
+                return;
+            }
+        }
+        // Skipped action variable: fork into both 0 and 1 assignments.
+        rec(
+            node,
+            all_act_vars,
+            num_vars,
+            var_pos + 1,
+            mask,
+            sentinel,
+            out,
+        );
+        rec(
+            node,
+            all_act_vars,
+            num_vars,
+            var_pos + 1,
+            mask | bit,
+            sentinel,
+            out,
+        );
+    }
+
+    rec(
+        regular_node(act_root.0),
+        all_act_vars,
+        num_vars,
+        0,
+        0,
+        sentinel.0,
+        out,
+    );
+}
+
+/// Replaces action-subtree roots (`var >= first_act_var`) in `root` with their
+/// scalar values from `replacements`, turning `sentinel` leaves into `0.0`.
+///
+/// Runs fully in parallel on Lace via `Sylvan_mtbdd_uapply`, using a monotonic
+/// 64-bit epoch so Sylvan's lock-free operation cache never collides across calls.
+pub fn add_substitute_subtrees(
+    root: AddNode,
+    replacements: &HashMap<AddNode, f64>,
+    first_act_var: BDDVAR,
+    sentinel: AddNode,
+) -> AddNode {
+    let ctx = SubstituteCtx {
+        sentinel: sentinel.0,
+        first_act_var,
+        replacements: replacements as *const HashMap<AddNode, f64>,
+    };
+    let epoch = SUBSTITUTE_EPOCH.fetch_add(1, Ordering::Relaxed);
+    SUBSTITUTE_CTX.store(
+        &ctx as *const SubstituteCtx as *mut SubstituteCtx,
+        Ordering::Release,
+    );
+    let _guard = ResetSubstituteCtxGuard;
+
+    let op: MTBDD_UAPPLY_OP = mtbdd_substitute_uop;
+    AddNode(must_node(
+        unsafe { Sylvan_mtbdd_uapply(root.0, op, epoch) },
+        "Sylvan_mtbdd_uapply(substitute_subtrees)",
     ))
 }
 

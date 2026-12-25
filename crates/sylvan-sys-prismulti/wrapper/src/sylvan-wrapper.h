@@ -6,10 +6,13 @@
 #include <sylvan.h>
 
 /* Lace runtime */
+typedef void (*lace_for_cb)(size_t index, const void *ctx);
+
 void Lace_start(unsigned int n_workers, size_t dqsize);
 void Lace_stop(void);
 unsigned int Lace_workers(void);
 int Lace_is_worker(void);
+void Lace_parallel_for(size_t start, size_t end, size_t grain, lace_for_cb cb, const void *ctx);
 
 /* Sylvan common */
 void Sylvan_set_limits(size_t memory_cap, int table_ratio, int initial_ratio);
@@ -54,10 +57,13 @@ double Sylvan_mtbdd_getdouble(MTBDD terminal);
 MTBDD Sylvan_mtbdd_plus(MTBDD a, MTBDD b);
 MTBDD Sylvan_mtbdd_minus(MTBDD a, MTBDD b);
 MTBDD Sylvan_mtbdd_times(MTBDD a, MTBDD b);
+MTBDD Sylvan_mtbdd_min(MTBDD a, MTBDD b);
+MTBDD Sylvan_mtbdd_max(MTBDD a, MTBDD b);
 MTBDD Sylvan_mtbdd_ite(MTBDD f, MTBDD g, MTBDD h);
 
 MTBDD Sylvan_mtbdd_apply(MTBDD a, MTBDD b, mtbdd_apply_op op);
 MTBDD Sylvan_mtbdd_applyp(MTBDD a, MTBDD b, size_t p, mtbdd_applyp_op op, uint64_t opid);
+MTBDD Sylvan_mtbdd_uapply(MTBDD dd, mtbdd_uapply_op op, size_t param);
 
 MTBDD Sylvan_mtbdd_abstract_plus(MTBDD dd, MTBDD v);
 MTBDD Sylvan_mtbdd_abstract_max(MTBDD dd, MTBDD v);

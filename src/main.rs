@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 
 use clap::{Parser, ValueEnum};
-use prismulti::analyze::{analyse_dtmc, analyse_mdp};
+use prismulti::analyze::{analyse_csg, analyse_dtmc, analyse_mdp};
 use prismulti::ast::Expr;
-use prismulti::parser::{parse_dtmc, parse_dtmc_props, parse_mdp, parse_mdp_props};
+use prismulti::parser::{
+    parse_csg, parse_csg_props, parse_dtmc, parse_dtmc_props, parse_mdp, parse_mdp_props,
+};
 use prismulti::sym_check::{
-    CheckConfig, PropertyEvaluation, evaluate_mdp_property_at_initial_state_with_config,
+    CheckConfig, PropertyEvaluation, evaluate_csg_property_at_initial_state_with_config,
+    evaluate_mdp_property_at_initial_state_with_config,
     evaluate_property_at_initial_state_with_config,
 };
 use tracing::Level;
@@ -16,6 +19,7 @@ use tracing_subscriber::FmtSubscriber;
 enum ModelType {
     Dtmc,
     Mdp,
+    Csg,
 }
 
 impl ModelType {
@@ -23,6 +27,7 @@ impl ModelType {
         match self {
             ModelType::Dtmc => "DTMC",
             ModelType::Mdp => "MDP",
+            ModelType::Csg => "CSG",
         }
     }
 }
@@ -56,6 +61,10 @@ struct Args {
     /// Verify post-solve Bellman residuals and partition invariants (always on in debug builds).
     #[arg(long)]
     verify: bool,
+
+    /// Disable parallel matrix-game LP solving across Lace workers in CSG hybridVal.
+    #[arg(long)]
+    no_parallel_lp: bool,
 }
 
 fn parse_const_arg(input: &str) -> anyhow::Result<HashMap<String, String>> {
@@ -207,6 +216,7 @@ fn main() {
     let check_config = CheckConfig {
         use_restrict: !args.no_restrict,
         check_invariants: args.verify || cfg!(debug_assertions),
+        parallel_lp: !args.no_parallel_lp,
     };
 
     match args.model_type {
@@ -350,6 +360,97 @@ fn main() {
                 info!("Checking property #{}: {}", prop_number, property);
                 match evaluate_mdp_property_at_initial_state_with_config(
                     &mut symbolic_mdp,
+                    &property,
+                    check_config,
+                ) {
+                    Ok(PropertyEvaluation::Probability(value)) => {
+                        println!("  {}. {} = {}", prop_number, property, value);
+                    }
+                    Ok(PropertyEvaluation::Unsupported(reason)) => {
+                        println!("  {}. {} = unsupported ({})", prop_number, property, reason);
+                    }
+                    Err(e) => {
+                        eprintln!("  {}. {} = error: {}", prop_number, property, e);
+                    }
+                }
+                debug!("Finished property #{}", prop_number);
+            }
+        }
+        ModelType::Csg => {
+            let mut ast = match parse_csg(&model_str) {
+                Ok(ast) => ast,
+                Err(e) => {
+                    eprintln!("Failed to parse CSG model: {e}");
+                    return;
+                }
+            };
+            if let Some(props_str) = props_str {
+                match parse_csg_props(&props_str) {
+                    Ok((mut prop_constants, mut properties)) => {
+                        ast.constants.append(&mut prop_constants);
+                        ast.properties.append(&mut properties);
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to parse CSG property file: {e}");
+                        return;
+                    }
+                }
+            }
+
+            let analyzed = analyse_csg(&mut ast, &const_overrides);
+            let info = match analyzed {
+                Ok(info) => {
+                    print_analysis_summary(&ast, &info);
+                    println!("  Players:");
+                    for (p, name) in info.player_names.iter().enumerate() {
+                        println!(
+                            "    {}. {} (modules: {:?}, actions: {:?})",
+                            p + 1,
+                            name,
+                            info.player_modules[p],
+                            info.player_actions[p]
+                        );
+                    }
+                    if !info.non_player_modules.is_empty() {
+                        println!("  Non-player modules: {:?}", info.non_player_modules);
+                    }
+                    info
+                }
+                Err(e) => {
+                    eprintln!("Model analysis failed: {e}");
+                    return;
+                }
+            };
+
+            let mut symbolic_csg = prismulti::constr_symbolic::build_symbolic_csg(ast, info);
+
+            println!("Symbolic CSG:\n  {}", symbolic_csg.describe().join("  "));
+
+            if symbolic_csg.ast.properties.is_empty() {
+                info!("No properties found; skipping model checking");
+                return;
+            }
+
+            let selected = match &args.props {
+                Some(indices) => {
+                    match parse_prop_indices_arg(indices, symbolic_csg.ast.properties.len()) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("Failed to parse --props: {e}");
+                            return;
+                        }
+                    }
+                }
+                None => (0..symbolic_csg.ast.properties.len()).collect(),
+            };
+
+            println!("Checking {} selected properties", selected.len());
+            for &prop_idx in &selected {
+                let prop_number = prop_idx + 1;
+                let property = symbolic_csg.ast.properties[prop_idx].clone();
+                info!("Checking property #{}: {}", prop_number, property);
+                match evaluate_csg_property_at_initial_state_with_config(
+                    &mut symbolic_csg,
                     &property,
                     check_config,
                 ) {

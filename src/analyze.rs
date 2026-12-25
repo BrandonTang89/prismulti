@@ -1,10 +1,12 @@
-//! Semantic analysis and normalization for PRISM DTMC and MDP models.
+//! Semantic analysis and normalization for PRISM DTMC, MDP, and CSG models.
 //!
-//! Expands renamed modules, resolves and folds constants (incorporating CLI
-//! `--const` overrides), expands `label` definitions into properties, performs
-//! type and domain validation, and produces deterministic [`BasicModelInfo`]
-//! metadata consumed by symbolic construction and model checking.
-use std::collections::{HashMap, HashSet};
+//! Expands formulas and renamed modules, resolves and folds constants
+//! (incorporating CLI `--const` overrides), expands `label` definitions into
+//! properties, performs type, domain, and player/action ownership validation,
+//! and produces deterministic [`BasicModelInfo`] / [`CSGModelInfo`] metadata
+//! consumed by symbolic construction and model checking.
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Deref;
 
 use crate::ast::*;
 use anyhow::{Result, anyhow, bail};
@@ -73,24 +75,68 @@ pub type DTMCModelInfo = BasicModelInfo;
 /// Semantic analysis metadata for an MDP model.
 pub type MDPModelInfo = BasicModelInfo;
 
+/// Semantic analysis metadata for a Concurrent Stochastic Game (CSG) model.
+#[derive(Clone, Debug)]
+pub struct CSGModelInfo {
+    /// Shared module/variable bounds metadata (accessible via `Deref`).
+    pub basic: BasicModelInfo,
+    /// Player names in declaration order (`0..num_players`).
+    pub player_names: Vec<String>,
+    /// Modules controlled by each player `p` (in player declaration order).
+    pub player_modules: Vec<Vec<String>>,
+    /// Module name -> owning player index (`None` for non-player modules).
+    pub player_of_module: HashMap<String, usize>,
+    /// Non-player module names in declaration order.
+    pub non_player_modules: Vec<String>,
+    /// Non-idle action names owned by each player `p` in deterministic first-appearance order.
+    /// Local action encoding: `0` = idle `⊥_p`, `1 + i` = `player_actions[p][i]`.
+    pub player_actions: Vec<Vec<String>>,
+    /// Explicit action name -> `(owner_player_idx, 1-based local_action_idx)`.
+    pub action_owner_and_idx: HashMap<String, (usize, usize)>,
+}
+
+impl Deref for CSGModelInfo {
+    type Target = BasicModelInfo;
+
+    fn deref(&self) -> &Self::Target {
+        &self.basic
+    }
+}
+
+impl CSGModelInfo {
+    /// Number of players declared in the CSG.
+    pub fn num_players(&self) -> usize {
+        self.player_names.len()
+    }
+
+    /// Looks up a 0-based player index by player name.
+    pub fn player_index_by_name(&self, name: &str) -> Option<usize> {
+        self.player_names.iter().position(|n| n == name)
+    }
+
+    /// Returns `true` when `module` is controlled by a player.
+    pub fn is_player_module(&self, module: &str) -> bool {
+        self.player_of_module.contains_key(module)
+    }
+}
+
 /// Semantically analyzes and normalizes a parsed DTMC model and its properties in place.
 ///
-/// Applies `const_overrides`, expands renamed modules, resolves and folds constants
-/// and labels, validates types and temporal bounds, and returns [`DTMCModelInfo`].
+/// Applies `const_overrides`, expands formulas and renamed modules, resolves and folds
+/// constants and labels, validates types and temporal bounds, and returns [`DTMCModelInfo`].
 pub fn analyse_dtmc(
     model: &mut DTMCAst,
     const_overrides: &HashMap<String, String>,
 ) -> Result<DTMCModelInfo> {
-    let info = analyse_basic_model(&mut model.basic, const_overrides)?;
-
-    let (symbol_types, constant_values) = get_symbol_table(&model.basic, const_overrides)?;
-    let labels_by_name = analyze_labels(&mut model.labels, &symbol_types, &constant_values)?;
+    let (info, symbol_types, constant_values, labels_by_name, formulas_by_name) =
+        analyse_common_model(&mut model.basic, const_overrides, false)?;
 
     analyze_properties(
         &mut model.properties,
         &symbol_types,
         &constant_values,
         &labels_by_name,
+        &formulas_by_name,
     )?;
 
     Ok(info)
@@ -98,48 +144,214 @@ pub fn analyse_dtmc(
 
 /// Semantically analyzes and normalizes a parsed MDP model and its properties in place.
 ///
-/// Applies `const_overrides`, expands renamed modules (including explicit action
+/// Applies `const_overrides`, expands formulas and renamed modules (including explicit action
 /// renames while keeping unlabeled `[]` commands unlabeled), resolves and folds
 /// constants and labels, validates types and temporal bounds, and returns [`MDPModelInfo`].
 pub fn analyse_mdp(
     model: &mut MDPAst,
     const_overrides: &HashMap<String, String>,
 ) -> Result<MDPModelInfo> {
-    let info = analyse_basic_model(&mut model.basic, const_overrides)?;
-
-    let (symbol_types, constant_values) = get_symbol_table(&model.basic, const_overrides)?;
-    let labels_by_name = analyze_labels(&mut model.labels, &symbol_types, &constant_values)?;
+    let (info, symbol_types, constant_values, labels_by_name, formulas_by_name) =
+        analyse_common_model(&mut model.basic, const_overrides, false)?;
 
     analyze_properties(
         &mut model.properties,
         &symbol_types,
         &constant_values,
         &labels_by_name,
+        &formulas_by_name,
     )?;
 
     Ok(info)
 }
 
-fn get_symbol_table(
-    model: &BasicAst,
+/// Semantically analyzes and normalizes a parsed CSG model and its properties in place.
+///
+/// Applies `const_overrides`, expands formulas before renamed modules, resolves and folds
+/// constants and labels, validates player/module ownership, disjoint per-player actions,
+/// distinct-player multi-action lists, primed update RHS expressions, and coalition queries.
+pub fn analyse_csg(
+    model: &mut CSGAst,
     const_overrides: &HashMap<String, String>,
-) -> Result<(HashMap<String, TypeKind>, HashMap<String, Expr>)> {
-    let mut symbol_types: HashMap<String, TypeKind> = HashMap::new();
-    for (name, decl) in &model.constants {
-        symbol_types.insert(name.clone(), const_type_to_kind(&decl.const_type));
+) -> Result<CSGModelInfo> {
+    let (basic, symbol_types, constant_values, labels_by_name, formulas_by_name) =
+        analyse_common_model(&mut model.basic, const_overrides, true)?;
+
+    if model.model.players.is_empty() {
+        bail!("CSG model must declare at least one player");
     }
-    for module in &model.modules {
-        for var_decl in &module.local_vars {
-            let kind = var_type_to_kind(&var_decl.var_type);
-            symbol_types.insert(var_decl.name.clone(), kind);
+
+    let module_name_set: HashSet<&str> = basic.module_names.iter().map(String::as_str).collect();
+    let mut player_names = Vec::with_capacity(model.model.players.len());
+    let mut player_name_set: HashSet<String> = HashSet::new();
+    let mut player_modules: Vec<Vec<String>> = Vec::with_capacity(model.model.players.len());
+    let mut player_of_module: HashMap<String, usize> = HashMap::new();
+
+    for (p_idx, player) in model.model.players.iter().enumerate() {
+        if !player_name_set.insert(player.name.clone()) {
+            bail!("Duplicate player declaration '{}'.", player.name);
+        }
+        if player.modules.is_empty() {
+            bail!("Player '{}' must control at least one module.", player.name);
+        }
+        let mut owned = Vec::with_capacity(player.modules.len());
+        for mod_name in &player.modules {
+            if !module_name_set.contains(mod_name.as_str()) {
+                bail!(
+                    "Player '{}' references unknown module '{}'.",
+                    player.name,
+                    mod_name
+                );
+            }
+            if let Some(&prev_player) = player_of_module.get(mod_name) {
+                bail!(
+                    "Module '{}' is assigned to multiple players ('{}' and '{}').",
+                    mod_name,
+                    model.model.players[prev_player].name,
+                    player.name
+                );
+            }
+            player_of_module.insert(mod_name.clone(), p_idx);
+            owned.push(mod_name.clone());
+        }
+        player_names.push(player.name.clone());
+        player_modules.push(owned);
+    }
+
+    let non_player_modules: Vec<String> = basic
+        .module_names
+        .iter()
+        .filter(|m| !player_of_module.contains_key(m.as_str()))
+        .cloned()
+        .collect();
+
+    // Pass 1: Collect primary action ownership from player-controlled modules.
+    let mut player_actions: Vec<Vec<String>> = vec![Vec::new(); player_names.len()];
+    let mut action_owner_and_idx: HashMap<String, (usize, usize)> = HashMap::new();
+
+    for module in &model.basic.modules {
+        let Some(&owner) = player_of_module.get(&module.name) else {
+            continue;
+        };
+        for command in &module.commands {
+            let Some(primary_action) = command.labels.first() else {
+                bail!(
+                    "Commands in player-controlled module '{}' (player '{}') cannot be unlabelled.",
+                    module.name,
+                    player_names[owner]
+                );
+            };
+            if let Some(&(existing_owner, _)) = action_owner_and_idx.get(primary_action) {
+                if existing_owner != owner {
+                    bail!(
+                        "Action '{}' in module '{}' (player '{}') is already owned by player '{}'. Player action sets must be disjoint.",
+                        primary_action,
+                        module.name,
+                        player_names[owner],
+                        player_names[existing_owner]
+                    );
+                }
+            } else {
+                player_actions[owner].push(primary_action.clone());
+                let local_idx = player_actions[owner].len(); // 1-based; 0 is reserved for idle
+                action_owner_and_idx.insert(primary_action.clone(), (owner, local_idx));
+            }
         }
     }
 
-    let mut model_copy = model.clone();
-    let constant_values =
-        apply_and_resolve_constants(&mut model_copy, &symbol_types, const_overrides)?;
+    // Pass 2: Validate every action list in every module (player and non-player).
+    for module in &model.basic.modules {
+        for command in &module.commands {
+            let mut seen_players: HashSet<usize> = HashSet::new();
+            for action in &command.labels {
+                let Some(&(owner, _)) = action_owner_and_idx.get(action) else {
+                    bail!(
+                        "Action '{}' in module '{}' is not owned by any player module.",
+                        action,
+                        module.name
+                    );
+                };
+                if !seen_players.insert(owner) {
+                    bail!(
+                        "Command in module '{}' has multiple actions belonging to player '{}': {:?}",
+                        module.name,
+                        player_names[owner],
+                        command.labels
+                    );
+                }
+            }
+        }
+    }
 
-    Ok((symbol_types, constant_values))
+    let info = CSGModelInfo {
+        basic,
+        player_names,
+        player_modules,
+        player_of_module,
+        non_player_modules,
+        player_actions,
+        action_owner_and_idx,
+    };
+
+    // Pass 3: Resolve coalitions and analyze CSG probability properties.
+    for property in &mut model.properties {
+        match property {
+            CSGProperty::MaxProbQuery { coalition, path }
+            | CSGProperty::MinProbQuery { coalition, path } => {
+                *coalition = resolve_coalition(coalition, &info)?;
+                expand_formulas_in_path_formula(path, &formulas_by_name)?;
+                expand_label_refs_in_path_formula(path, &labels_by_name)?;
+                fold_path_formula(path, &constant_values);
+                type_check_path_formula(path, &symbol_types)?;
+                validate_path_formula_semantics(path, &symbol_types)?;
+            }
+            CSGProperty::RewardQuery(_) | CSGProperty::NonZeroSumQuery(_) => {}
+        }
+    }
+
+    Ok(info)
+}
+
+fn resolve_coalition(coalition: &Coalition, info: &CSGModelInfo) -> Result<Coalition> {
+    match coalition {
+        Coalition::All => Ok(Coalition::Resolved((0..info.num_players()).collect())),
+        Coalition::Resolved(indices) => {
+            for &idx in indices {
+                if idx >= info.num_players() {
+                    bail!(
+                        "Resolved coalition player index {} out of bounds (model has {} players).",
+                        idx,
+                        info.num_players()
+                    );
+                }
+            }
+            Ok(Coalition::Resolved(indices.clone()))
+        }
+        Coalition::Players(refs) => {
+            let mut resolved = BTreeSet::new();
+            for pref in refs {
+                match pref {
+                    PlayerRef::Name(name) => {
+                        let Some(idx) = info.player_index_by_name(name) else {
+                            bail!("Unknown player '{}' in coalition.", name);
+                        };
+                        resolved.insert(idx);
+                    }
+                    PlayerRef::Index(one_based) => {
+                        if *one_based == 0 || *one_based > info.num_players() {
+                            bail!(
+                                "Player index {} in coalition out of range 1..={}.",
+                                one_based,
+                                info.num_players()
+                            );
+                        }
+                        resolved.insert(one_based - 1);
+                    }
+                }
+            }
+            Ok(Coalition::Resolved(resolved.into_iter().collect()))
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,6 +540,79 @@ fn infer_expr_type(expr: &Expr, symbol_types: &HashMap<String, TypeKind>) -> Res
                 )))
             }
         }
+        Expr::FuncCall { func, args } => {
+            let numeric = |t: TypeKind| t == TypeKind::Int || t == TypeKind::Float;
+            match func {
+                BuiltinFunc::Min | BuiltinFunc::Max => {
+                    if args.len() < 2 {
+                        return Err(err(format!(
+                            "Function '{}' expects at least 2 arguments, found {}.",
+                            func,
+                            args.len()
+                        )));
+                    }
+                    let mut has_float = false;
+                    for arg in args {
+                        let at = infer_expr_type(arg, symbol_types)?;
+                        if !numeric(at) {
+                            return Err(err(format!(
+                                "Type error: '{}' expects numeric arguments, found {}.",
+                                func,
+                                at.as_str()
+                            )));
+                        }
+                        if at == TypeKind::Float {
+                            has_float = true;
+                        }
+                    }
+                    Ok(if has_float {
+                        TypeKind::Float
+                    } else {
+                        TypeKind::Int
+                    })
+                }
+                BuiltinFunc::Pow => {
+                    if args.len() != 2 {
+                        return Err(err(format!(
+                            "Function 'pow' expects 2 arguments, found {}.",
+                            args.len()
+                        )));
+                    }
+                    let lt = infer_expr_type(&args[0], symbol_types)?;
+                    let rt = infer_expr_type(&args[1], symbol_types)?;
+                    if !numeric(lt) || !numeric(rt) {
+                        return Err(err(format!(
+                            "Type error: 'pow' expects numeric operands, found {}/{}.",
+                            lt.as_str(),
+                            rt.as_str()
+                        )));
+                    }
+                    let neg_int_exp = matches!(args[1].as_ref(), Expr::IntLit(v) if *v < 0)
+                        || matches!(args[1].as_ref(), Expr::UnaryOp { op: UnOp::Neg, .. });
+                    if lt == TypeKind::Int && rt == TypeKind::Int && !neg_int_exp {
+                        Ok(TypeKind::Int)
+                    } else {
+                        Ok(TypeKind::Float)
+                    }
+                }
+                BuiltinFunc::Floor => {
+                    if args.len() != 1 {
+                        return Err(err(format!(
+                            "Function 'floor' expects 1 argument, found {}.",
+                            args.len()
+                        )));
+                    }
+                    let at = infer_expr_type(&args[0], symbol_types)?;
+                    if !numeric(at) {
+                        return Err(err(format!(
+                            "Type error: 'floor' expects a numeric argument, found {}.",
+                            at.as_str()
+                        )));
+                    }
+                    Ok(TypeKind::Int)
+                }
+            }
+        }
     }
 }
 
@@ -437,6 +722,87 @@ fn fold_expr(expr: &Expr, constant_values: &HashMap<String, Expr>) -> Expr {
                 },
             }
         }
+        Expr::FuncCall { func, args } => {
+            let folded_args: Vec<Box<Expr>> = args
+                .iter()
+                .map(|a| Box::new(fold_expr(a, constant_values)))
+                .collect();
+            let all_numeric_lits = folded_args
+                .iter()
+                .all(|a| matches!(a.as_ref(), Expr::IntLit(_) | Expr::FloatLit(_)));
+            if !all_numeric_lits {
+                return Expr::FuncCall {
+                    func: *func,
+                    args: folded_args,
+                };
+            }
+            let all_ints = folded_args
+                .iter()
+                .all(|a| matches!(a.as_ref(), Expr::IntLit(_)));
+            match func {
+                BuiltinFunc::Min => {
+                    if all_ints {
+                        let min_v = folded_args
+                            .iter()
+                            .map(|a| match a.as_ref() {
+                                Expr::IntLit(v) => *v,
+                                _ => unreachable!(),
+                            })
+                            .min()
+                            .expect("min requires >= 2 args");
+                        Expr::IntLit(min_v)
+                    } else {
+                        let min_v = folded_args
+                            .iter()
+                            .map(|a| expr_to_f64(a))
+                            .fold(f64::INFINITY, f64::min);
+                        Expr::FloatLit(min_v)
+                    }
+                }
+                BuiltinFunc::Max => {
+                    if all_ints {
+                        let max_v = folded_args
+                            .iter()
+                            .map(|a| match a.as_ref() {
+                                Expr::IntLit(v) => *v,
+                                _ => unreachable!(),
+                            })
+                            .max()
+                            .expect("max requires >= 2 args");
+                        Expr::IntLit(max_v)
+                    } else {
+                        let max_v = folded_args
+                            .iter()
+                            .map(|a| expr_to_f64(a))
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        Expr::FloatLit(max_v)
+                    }
+                }
+                BuiltinFunc::Pow if folded_args.len() == 2 => {
+                    match (folded_args[0].as_ref(), folded_args[1].as_ref()) {
+                        (Expr::IntLit(a), Expr::IntLit(b)) if *b >= 0 => {
+                            if let Some(p) = a.checked_pow(*b as u32) {
+                                Expr::IntLit(p)
+                            } else {
+                                Expr::FloatLit((*a as f64).powf(*b as f64))
+                            }
+                        }
+                        _ => Expr::FloatLit(
+                            expr_to_f64(&folded_args[0]).powf(expr_to_f64(&folded_args[1])),
+                        ),
+                    }
+                }
+                BuiltinFunc::Floor if folded_args.len() == 1 => match folded_args[0].as_ref() {
+                    Expr::IntLit(v) => Expr::IntLit(*v),
+                    Expr::FloatLit(v) => Expr::IntLit(v.floor() as i32),
+                    _ => unreachable!(),
+                },
+                _ => Expr::FuncCall {
+                    func: *func,
+                    args: folded_args,
+                },
+            }
+        }
     }
 }
 
@@ -497,12 +863,175 @@ fn expand_label_refs_in_expr(
             expand_label_refs_in_expr(then_branch.as_mut(), labels_by_name, resolving)?;
             expand_label_refs_in_expr(else_branch.as_mut(), labels_by_name, resolving)
         }
+        Expr::FuncCall { args, .. } => {
+            for arg in args {
+                expand_label_refs_in_expr(arg.as_mut(), labels_by_name, resolving)?;
+            }
+            Ok(())
+        }
         Expr::BoolLit(_)
         | Expr::IntLit(_)
         | Expr::FloatLit(_)
         | Expr::Ident(_)
         | Expr::PrimedIdent(_) => Ok(()),
     }
+}
+
+fn expand_formulas_in_expr(
+    expr: &mut Expr,
+    formulas_by_name: &HashMap<String, Box<Expr>>,
+    resolving: &mut Vec<String>,
+) -> Result<()> {
+    match expr {
+        Expr::Ident(name) => {
+            if let Some(formula_expr) = formulas_by_name.get(name).cloned() {
+                if resolving.iter().any(|n| n == name) {
+                    let mut cycle = resolving.clone();
+                    cycle.push(name.clone());
+                    bail!("Cyclic formula definition detected: {}", cycle.join(" -> "));
+                }
+                resolving.push(name.clone());
+                let mut expanded = *formula_expr;
+                expand_formulas_in_expr(&mut expanded, formulas_by_name, resolving)?;
+                resolving.pop();
+                *expr = expanded;
+            }
+            Ok(())
+        }
+        Expr::PrimedIdent(name) => {
+            if formulas_by_name.contains_key(name) {
+                bail!(
+                    "Formula '{}' cannot be referenced as a primed variable.",
+                    name
+                );
+            }
+            Ok(())
+        }
+        Expr::UnaryOp { operand, .. } => {
+            expand_formulas_in_expr(operand.as_mut(), formulas_by_name, resolving)
+        }
+        Expr::BinOp { lhs, rhs, .. } => {
+            expand_formulas_in_expr(lhs.as_mut(), formulas_by_name, resolving)?;
+            expand_formulas_in_expr(rhs.as_mut(), formulas_by_name, resolving)
+        }
+        Expr::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expand_formulas_in_expr(cond.as_mut(), formulas_by_name, resolving)?;
+            expand_formulas_in_expr(then_branch.as_mut(), formulas_by_name, resolving)?;
+            expand_formulas_in_expr(else_branch.as_mut(), formulas_by_name, resolving)
+        }
+        Expr::FuncCall { args, .. } => {
+            for arg in args {
+                expand_formulas_in_expr(arg.as_mut(), formulas_by_name, resolving)?;
+            }
+            Ok(())
+        }
+        Expr::BoolLit(_) | Expr::IntLit(_) | Expr::FloatLit(_) | Expr::LabelRef(_) => Ok(()),
+    }
+}
+
+fn expand_formulas_in_box_expr(
+    expr: &mut Box<Expr>,
+    formulas_by_name: &HashMap<String, Box<Expr>>,
+) -> Result<()> {
+    if formulas_by_name.is_empty() {
+        return Ok(());
+    }
+    expand_formulas_in_expr(expr.as_mut(), formulas_by_name, &mut Vec::new())
+}
+
+fn expand_formulas_in_path_formula(
+    path: &mut PathFormula,
+    formulas_by_name: &HashMap<String, Box<Expr>>,
+) -> Result<()> {
+    if formulas_by_name.is_empty() {
+        return Ok(());
+    }
+    match path {
+        PathFormula::Next(phi) => expand_formulas_in_box_expr(phi, formulas_by_name),
+        PathFormula::Until { lhs, rhs, bound } | PathFormula::Release { lhs, rhs, bound } => {
+            expand_formulas_in_box_expr(lhs, formulas_by_name)?;
+            expand_formulas_in_box_expr(rhs, formulas_by_name)?;
+            if let Some(k) = bound {
+                expand_formulas_in_box_expr(k, formulas_by_name)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn build_and_expand_model_formulas(model: &mut BasicAst) -> Result<HashMap<String, Box<Expr>>> {
+    let mut formulas_by_name: HashMap<String, Box<Expr>> = HashMap::new();
+    for formula in &model.formulas {
+        if formulas_by_name
+            .insert(formula.name.clone(), formula.expr.clone())
+            .is_some()
+        {
+            bail!("Duplicate formula declaration '{}'.", formula.name);
+        }
+    }
+    if formulas_by_name.is_empty() {
+        return Ok(formulas_by_name);
+    }
+
+    // Detect cycles across all declared formulas upfront.
+    for name in formulas_by_name.keys() {
+        let mut expr = *formulas_by_name[name].clone();
+        let mut resolving = vec![name.clone()];
+        expand_formulas_in_expr(&mut expr, &formulas_by_name, &mut resolving)?;
+    }
+
+    // Reject attempts to rename a formula inside a renamed module declaration.
+    for renamed in &model.renamed_modules {
+        for (from, _) in &renamed.renames {
+            if formulas_by_name.contains_key(from) {
+                bail!(
+                    "Formula '{}' cannot be renamed in module '{}' (formulas are expanded before module renaming).",
+                    from,
+                    renamed.name
+                );
+            }
+        }
+    }
+
+    // Expand formulas in base modules BEFORE renamed-module expansion.
+    for module in &mut model.modules {
+        for var_decl in &mut module.local_vars {
+            if let VarType::BoundedInt { lo, hi } = &mut var_decl.var_type {
+                expand_formulas_in_box_expr(lo, &formulas_by_name)?;
+                expand_formulas_in_box_expr(hi, &formulas_by_name)?;
+            }
+            expand_formulas_in_box_expr(&mut var_decl.init, &formulas_by_name)?;
+        }
+        for command in &mut module.commands {
+            expand_formulas_in_box_expr(&mut command.guard, &formulas_by_name)?;
+            for update in &mut command.updates {
+                expand_formulas_in_box_expr(&mut update.prob, &formulas_by_name)?;
+                for assignment in &mut update.assignments {
+                    if let Expr::BinOp {
+                        lhs: _,
+                        op: BinOp::Eq,
+                        rhs,
+                    } = assignment.as_mut()
+                    {
+                        expand_formulas_in_box_expr(rhs, &formulas_by_name)?;
+                    } else {
+                        expand_formulas_in_box_expr(assignment, &formulas_by_name)?;
+                    }
+                }
+            }
+        }
+    }
+
+    // Expand formulas in label declarations.
+    for label in &mut model.labels {
+        expand_formulas_in_box_expr(&mut label.expr, &formulas_by_name)?;
+    }
+
+    Ok(formulas_by_name)
 }
 
 fn expand_label_refs_in_box_expr(
@@ -532,7 +1061,7 @@ fn expand_label_refs_in_path_formula(
 fn ensure_no_primed_idents(expr: &Expr, where_msg: &str) -> Result<()> {
     match expr {
         Expr::PrimedIdent(name) => bail!(
-            "{}: primed identifier '{}' is not allowed in property state formulas.",
+            "{}: primed identifier '{}' is not allowed here.",
             where_msg,
             name
         ),
@@ -550,11 +1079,42 @@ fn ensure_no_primed_idents(expr: &Expr, where_msg: &str) -> Result<()> {
             ensure_no_primed_idents(then_branch, where_msg)?;
             ensure_no_primed_idents(else_branch, where_msg)
         }
+        Expr::FuncCall { args, .. } => {
+            for arg in args {
+                ensure_no_primed_idents(arg, where_msg)?;
+            }
+            Ok(())
+        }
         Expr::BoolLit(_)
         | Expr::IntLit(_)
         | Expr::FloatLit(_)
         | Expr::Ident(_)
         | Expr::LabelRef(_) => Ok(()),
+    }
+}
+
+fn contains_primed_ident(expr: &Expr, target: &str) -> bool {
+    match expr {
+        Expr::PrimedIdent(name) => name == target,
+        Expr::UnaryOp { operand, .. } => contains_primed_ident(operand, target),
+        Expr::BinOp { lhs, rhs, .. } => {
+            contains_primed_ident(lhs, target) || contains_primed_ident(rhs, target)
+        }
+        Expr::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            contains_primed_ident(cond, target)
+                || contains_primed_ident(then_branch, target)
+                || contains_primed_ident(else_branch, target)
+        }
+        Expr::FuncCall { args, .. } => args.iter().any(|a| contains_primed_ident(a, target)),
+        Expr::BoolLit(_)
+        | Expr::IntLit(_)
+        | Expr::FloatLit(_)
+        | Expr::Ident(_)
+        | Expr::LabelRef(_) => false,
     }
 }
 
@@ -698,6 +1258,11 @@ fn rename_expr(expr: &mut Expr, renames: &HashMap<String, String>) {
             rename_expr(then_branch.as_mut(), renames);
             rename_expr(else_branch.as_mut(), renames);
         }
+        Expr::FuncCall { args, .. } => {
+            for arg in args {
+                rename_expr(arg.as_mut(), renames);
+            }
+        }
     }
 }
 
@@ -840,10 +1405,12 @@ fn analyze_properties<P: PropertyExt>(
     symbol_types: &HashMap<String, TypeKind>,
     constant_values: &HashMap<String, Expr>,
     labels_by_name: &HashMap<String, Box<Expr>>,
+    formulas_by_name: &HashMap<String, Box<Expr>>,
 ) -> Result<()> {
     for property in properties {
         let path = property.path_formula_mut();
 
+        expand_formulas_in_path_formula(path, formulas_by_name)?;
         expand_label_refs_in_path_formula(path, labels_by_name)?;
         fold_path_formula(path, constant_values);
         type_check_path_formula(path, symbol_types)?;
@@ -990,27 +1557,36 @@ fn type_check_expr(expr: &Expr, symbol_types: &HashMap<String, TypeKind>) -> Res
 }
 
 /// Analyze and normalize a DTMC/MDP AST before symbolic translation.
-///
-/// This pass:
-/// 1. expands renamed modules and builds a global symbol table,
-/// 2. validates `--const` override keys,
-/// 3. applies/validates/folds constant declarations,
-/// 4. folds constants through variable declarations and checks bounds/init expressions,
-/// 5. folds constants through commands and validates guards/probabilities/assignments,
-/// 6. Expand labels, resolving nested labels
-/// 7. folds constants and labels through properties and validates path formulas,
-/// 8. validates command action labels (leaving unlabeled commands as `labels == []`),
-/// 9. collects module/action/asynchronous-command/variable metadata for symbolic construction.
 pub fn analyse_basic_model(
     model: &mut BasicAst,
     const_overrides: &HashMap<String, String>,
 ) -> Result<BasicModelInfo> {
+    let (info, _, _, _, _) = analyse_common_model(model, const_overrides, false)?;
+    Ok(info)
+}
+
+#[allow(clippy::type_complexity)]
+fn analyse_common_model(
+    model: &mut BasicAst,
+    const_overrides: &HashMap<String, String>,
+    is_csg: bool,
+) -> Result<(
+    BasicModelInfo,
+    HashMap<String, TypeKind>,
+    HashMap<String, Expr>,
+    HashMap<String, Box<Expr>>,
+    HashMap<String, Box<Expr>>,
+)> {
+    let formulas_by_name = build_and_expand_model_formulas(model)?;
     expand_renamed_modules(model)?;
 
     let const_overrides = parse_const_overrides(const_overrides);
 
     let mut symbol_types: HashMap<String, TypeKind> = HashMap::new();
     for (name, decl) in &model.constants {
+        if formulas_by_name.contains_key(name) {
+            bail!("Constant '{}' collides with formula declaration.", name);
+        }
         if symbol_types
             .insert(name.clone(), const_type_to_kind(&decl.const_type))
             .is_some()
@@ -1021,6 +1597,12 @@ pub fn analyse_basic_model(
 
     for module in &model.modules {
         for var_decl in &module.local_vars {
+            if formulas_by_name.contains_key(&var_decl.name) {
+                bail!(
+                    "Local variable '{}' collides with formula declaration.",
+                    var_decl.name
+                );
+            }
             let kind = var_type_to_kind(&var_decl.var_type);
             if symbol_types.insert(var_decl.name.clone(), kind).is_some() {
                 bail!("Duplicate symbol declaration '{}'.", var_decl.name);
@@ -1037,10 +1619,15 @@ pub fn analyse_basic_model(
     let constant_values = apply_and_resolve_constants(model, &symbol_types, &const_overrides)?;
 
     for module in &mut model.modules {
+        let owned_vars: HashSet<String> =
+            module.local_vars.iter().map(|v| v.name.clone()).collect();
+
         for var_decl in &mut module.local_vars {
             let mut folded_bounds: Option<(i32, i32)> = None;
             match &mut var_decl.var_type {
                 VarType::BoundedInt { lo, hi } => {
+                    ensure_no_primed_idents(lo, &format!("In lower bound of '{}'", var_decl.name))?;
+                    ensure_no_primed_idents(hi, &format!("In upper bound of '{}'", var_decl.name))?;
                     fold_box_expr(lo, &constant_values);
                     fold_box_expr(hi, &constant_values);
                     type_check_expr(lo, &symbol_types)
@@ -1072,6 +1659,10 @@ pub fn analyse_basic_model(
                 VarType::Bool => {}
             }
 
+            ensure_no_primed_idents(
+                &var_decl.init,
+                &format!("In init expression of '{}'", var_decl.name),
+            )?;
             fold_box_expr(&mut var_decl.init, &constant_values);
             type_check_expr(&var_decl.init, &symbol_types)
                 .map_err(|e| anyhow!("In init expression of '{}': {}", var_decl.name, e))?;
@@ -1104,6 +1695,10 @@ pub fn analyse_basic_model(
         }
 
         for command in &mut module.commands {
+            ensure_no_primed_idents(
+                &command.guard,
+                &format!("In guard of module '{}'", module.name),
+            )?;
             fold_box_expr(&mut command.guard, &constant_values);
             type_check_expr(&command.guard, &symbol_types)
                 .map_err(|e| anyhow!("In guard of module '{}': {}", module.name, e))?;
@@ -1113,6 +1708,10 @@ pub fn analyse_basic_model(
             )?;
 
             for update in &mut command.updates {
+                ensure_no_primed_idents(
+                    &update.prob,
+                    &format!("In probability expression of module '{}'", module.name),
+                )?;
                 fold_box_expr(&mut update.prob, &constant_values);
                 type_check_expr(&update.prob, &symbol_types)
                     .map_err(|e| anyhow!("In probability expression: {}", e))?;
@@ -1122,6 +1721,7 @@ pub fn analyse_basic_model(
                     "Probability expressions must be int or float",
                 )?;
 
+                let mut assigned_targets: HashSet<String> = HashSet::new();
                 for assignment in &mut update.assignments {
                     fold_box_expr(assignment, &constant_values);
                     type_check_expr(assignment, &symbol_types)
@@ -1134,6 +1734,35 @@ pub fn analyse_basic_model(
                     } = assignment.as_ref()
                         && let Expr::PrimedIdent(name) = lhs.as_ref()
                     {
+                        if !owned_vars.contains(name) {
+                            bail!(
+                                "Module '{}' cannot modify variable '{}' owned by another module.",
+                                module.name,
+                                name
+                            );
+                        }
+                        if !assigned_targets.insert(name.clone()) {
+                            bail!(
+                                "Duplicate assignment to variable '{}' within the same update of module '{}'.",
+                                name,
+                                module.name
+                            );
+                        }
+                        if !is_csg {
+                            ensure_no_primed_idents(
+                                rhs,
+                                &format!(
+                                    "In assignment RHS for '{}' in module '{}'",
+                                    name, module.name
+                                ),
+                            )?;
+                        } else if contains_primed_ident(rhs, name) {
+                            bail!(
+                                "Cyclic self-dependency on primed variable '{}'' in module '{}'.",
+                                name,
+                                module.name
+                            );
+                        }
                         let lhs_ty = symbol_types
                             .get(name)
                             .copied()
@@ -1154,7 +1783,7 @@ pub fn analyse_basic_model(
         }
     }
 
-    let _labels_by_name = analyze_labels(&mut model.labels, &symbol_types, &constant_values)?;
+    let labels_by_name = analyze_labels(&mut model.labels, &symbol_types, &constant_values)?;
 
     let mut explicit_actions: Vec<String> = Vec::new();
     let mut synchronisation_actions: HashMap<String, Vec<String>> = HashMap::new();
@@ -1164,31 +1793,34 @@ pub fn analyse_basic_model(
     let mut var_bounds: HashMap<String, (i32, i32)> = HashMap::new();
 
     for module in &model.modules {
-        for command in &module.commands {
-            match command.labels.as_slice() {
-                [] => {
-                    *async_cmd_counts.entry(module.name.clone()).or_insert(0) += 1;
-                }
-                [action] => {
-                    if let Some(modules) = synchronisation_actions.get_mut(action) {
-                        if modules.last() != Some(&module.name) {
-                            modules.push(module.name.clone());
-                        }
-                    } else {
-                        explicit_actions.push(action.clone());
-                        synchronisation_actions.insert(action.clone(), vec![module.name.clone()]);
+        if !is_csg {
+            for command in &module.commands {
+                match command.labels.as_slice() {
+                    [] => {
+                        *async_cmd_counts.entry(module.name.clone()).or_insert(0) += 1;
                     }
-                    *act_cmd_counts
-                        .entry(action.clone())
-                        .or_default()
-                        .entry(module.name.clone())
-                        .or_insert(0) += 1;
-                }
-                _ => {
-                    bail!(
-                        "Multiple action labels on a single command are not supported: {:?}",
-                        command.labels
-                    );
+                    [action] => {
+                        if let Some(modules) = synchronisation_actions.get_mut(action) {
+                            if modules.last() != Some(&module.name) {
+                                modules.push(module.name.clone());
+                            }
+                        } else {
+                            explicit_actions.push(action.clone());
+                            synchronisation_actions
+                                .insert(action.clone(), vec![module.name.clone()]);
+                        }
+                        *act_cmd_counts
+                            .entry(action.clone())
+                            .or_default()
+                            .entry(module.name.clone())
+                            .or_insert(0) += 1;
+                    }
+                    _ => {
+                        bail!(
+                            "Multiple action labels on a single command are not supported: {:?}",
+                            command.labels
+                        );
+                    }
                 }
             }
         }
@@ -1223,7 +1855,7 @@ pub fn analyse_basic_model(
         }
     }
 
-    Ok(BasicModelInfo {
+    let info = BasicModelInfo {
         module_names: model.modules.iter().map(|m| m.name.clone()).collect(),
         explicit_actions,
         modules_of_act: synchronisation_actions,
@@ -1231,5 +1863,13 @@ pub fn analyse_basic_model(
         act_cmd_counts,
         module_of_var: local_variables,
         var_bounds,
-    })
+    };
+
+    Ok((
+        info,
+        symbol_types,
+        constant_values,
+        labels_by_name,
+        formulas_by_name,
+    ))
 }

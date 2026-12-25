@@ -14,10 +14,14 @@ cargo test -- --nocapture
 cargo test --test parser_tests -- --nocapture
 cargo test --test mdp_parser_tests -- --nocapture
 cargo test --test mdp_analyze_tests -- --nocapture
+cargo test --test csg_parser_tests -- --nocapture
+cargo test --test csg_analyze_tests -- --nocapture
 cargo test --test dtmc_sym_constr_tests -- --nocapture
 cargo test --test mdp_sym_constr_tests -- --nocapture
+cargo test --test csg_sym_constr_tests -- --nocapture
 cargo test --test dtmc_sym_check_tests -- --nocapture
 cargo test --test mdp_sym_check_tests -- --nocapture
+cargo test --test csg_sym_check_tests -- --nocapture
 cargo test --test sym_check_invariants -- --nocapture
 
 # Formatting and lint checks (enforced by `nix flake check`)
@@ -34,14 +38,20 @@ cargo clippy --all-targets -- --deny warnings
 | `src/dd_manager.rs` (`#[cfg(test)]`) | Unit | Sylvan `BddNode`/`AddNode` primitives: `add_mask`, `add_restrict`, `add_max_abstract`/`add_min_abstract`, `bdd_exists_abstract`, `build_swap_map`, `var_set_from_indices`, `extract_leftmost_path`, bit encoding. |
 | `src/sym_check/dtmc.rs` (`#[cfg(test)]`) | Unit | Exact BDD equality (`==`) of `prob0` and `prob1` with `use_restrict: true` vs. `false`. |
 | `src/sym_check/mdp.rs` (`#[cfg(test)]`) | Unit | Exact BDD equality (`==`) of `prob0_a`, `prob0_e`, `prob1_a`, and `prob1_e` with `use_restrict: true` vs. `false`. |
+| `src/sym_check/minimax.rs` (`#[cfg(test)]`) | Unit | Analytical fast paths (`1 x n`, `m x 1`, pure saddle points, shifted `2 x 2`) and `[0, 1]`-normalized `microlp` primal/dual minimax solving across symmetric, rectangular, and extreme-scale games. |
+| `src/sym_check/csg.rs` (`#[cfg(test)]`) | Unit | Exact BDD equality (`==`) of `prob0_csg` and `prob1_csg` with `use_restrict: true` vs. `false`, plus hoisted/`R_Y`-projected `prob1_csg` against textbook `Apre_C`. |
 | [`tests/parser_tests.rs`](../tests/parser_tests.rs) | Integration | DTMC model/property parsing, interspersed `const` declarations, optional initializers, strict bounds (`<k`), explicit `R`, renamed-module expansion, official PRISM Tier 1 & Tier 2 DTMC files. |
 | [`tests/mdp_parser_tests.rs`](../tests/mdp_parser_tests.rs) | Integration | MDP model/property parsing (`Pmin=?`, `Pmax=?`, labels, bounds, Tier 1 & Tier 2 PRISM MDP files). |
 | [`tests/mdp_analyze_tests.rs`](../tests/mdp_analyze_tests.rs) | Integration | Semantic analysis, unlabeled vs. explicit actions, local nondeterminism, renamed-module variable and simultaneous action renaming, validation errors. |
+| [`tests/csg_parser_tests.rs`](../tests/csg_parser_tests.rs) | Integration | CSG model & rPATL property parsing (`csg`, `player ... endplayer`, multi-action lists, primed RHS expressions, `formula`, `min`/`max`/`pow`/`floor`, untyped `const`, `<<C>> Pmax/min=?`, `<<1,2>>`, `<<>>`, `<<*>>`, mixed reward/equilibria `.prop` files). |
+| [`tests/csg_analyze_tests.rs`](../tests/csg_analyze_tests.rs) | Integration | CSG semantic validation: player/module ownership, disjoint per-player actions, multi-module players, rejection of unlabeled commands in player modules and duplicate-player action lists, formula expansion before module renaming, coalition resolution. |
 | [`tests/dtmc_sym_constr_tests.rs`](../tests/dtmc_sym_constr_tests.rs) | Integration | Symbolic DTMC construction: transition ADD node/terminal/minterm counts, reachable states, dead-end self-loops, concurrent action uniform normalization, stochasticity invariants. |
 | [`tests/mdp_sym_constr_tests.rs`](../tests/mdp_sym_constr_tests.rs) | Integration | Symbolic 3D MDP construction: `T(s, a, s')`, `T_01`, valid choices `M(s, a)`, Cartesian-product synchronization, canonical dead-end self-loops (`nd_zero`), zero-ND-bit degenerate models, Tier 1 & Tier 2 benchmarks. |
+| [`tests/csg_sym_constr_tests.rs`](../tests/csg_sym_constr_tests.rs) | Integration | Symbolic CSG construction: state-above-action variable ordering, reachable states, deadlock freedom via idle actions, rectangularity of `Avail`, stochasticity invariants across unit models and PRISM-games benchmarks (`jamming4`, `robot_coordination2`, `aloha_backoff3`, `ids_simple`, `power_control2`, `public_good_game2`). |
 | [`tests/dtmc_sym_check_tests.rs`](../tests/dtmc_sym_check_tests.rs) | Integration | DTMC model checking regressions (`X`, `U<=k`, `U`, `R<=k`, `R`, `F`, `G`, reward-unsupported handling, Tier 1 & Tier 2 PRISM benchmarks). Automatically runs runtime Bellman/partition invariants in debug builds. |
 | [`tests/mdp_sym_check_tests.rs`](../tests/mdp_sym_check_tests.rs) | Integration | MDP model checking regressions (`Pmin=?`/`Pmax=?`, end components, deadlocks, Tier 1 & Tier 2 PRISM benchmarks including `consensus_coin2`, `firewire_abst`, `leader_async3`, `phil_nofair3`). Automatically runs runtime Bellman/partition invariants in debug builds. |
-| [`tests/sym_check_invariants.rs`](../tests/sym_check_invariants.rs) | Integration | Metamorphic & structural invariants across all reachable states: full-ADD `restrict` on-vs-off equivalence, probability bounds $[0, 1]$, and $P_{\min} \le P_{\max}$. |
+| [`tests/csg_sym_check_tests.rs`](../tests/csg_sym_check_tests.rs) | Integration | CSG hybrid model checking regressions (`X`, `U<=k`, `U`, `F`, `G`, `R`, empty/total coalitions, `rps2`, `rps2_rounds`, `aloha_backoff2`, `aloha_backoff3`, `jamming4`, `robot_coordination2`, reward/nonzero-sum `Unsupported` handling). Automatically runs runtime minimax Bellman/partition invariants in debug builds. |
+| [`tests/sym_check_invariants.rs`](../tests/sym_check_invariants.rs) | Integration | Metamorphic & structural invariants across all reachable states: full-ADD `restrict` on-vs-off equivalence (DTMC/MDP/CSG), `parallel_lp` on-vs-off equivalence (CSG), probability bounds $[0, 1]$, $P_{\min} \le P_{\max}$, and CSG zero-sum coalition duality. |
 | [`tests/stress_concurrency.py`](../tests/stress_concurrency.py) | Stress script | Runs compiled DD test binaries concurrently across profiles, Lace worker counts, low-memory GC caps, and cache contention ratios to surface race conditions or missing GC root protection. |
 
 ---
@@ -57,24 +67,30 @@ pub struct CheckConfig {
     pub use_restrict: bool,
     /// Verify post-solve Bellman residuals and state-partition invariants.
     pub check_invariants: bool,
+    /// Solve distinct matrix-game sub-ADD roots in parallel on Lace workers in CSG `hybridVal`.
+    pub parallel_lp: bool,
 }
 ```
 
 Default values (`CheckConfig::default()`):
 - `use_restrict`: `true`
 - `check_invariants`: `cfg!(debug_assertions)` (`true` in debug builds and `cargo test`, `false` in `--release`)
+- `parallel_lp`: `true`
 
 ### Rust APIs
 
 - Default-config entry points (used by standard regression tests):
   - `sym_check::evaluate_property_at_initial_state(dtmc, property)`
   - `sym_check::evaluate_mdp_property_at_initial_state(mdp, property)`
+  - `sym_check::evaluate_csg_property_at_initial_state(csg, property)`
 - Explicit-config entry points:
   - `sym_check::evaluate_property_at_initial_state_with_config(dtmc, property, config)`
   - `sym_check::evaluate_mdp_property_at_initial_state_with_config(mdp, property, config)`
+  - `sym_check::evaluate_csg_property_at_initial_state_with_config(csg, property, config)`
 - Full probability-ADD entry points (return `Result<Option<AddNode>>`, allowing tests to inspect every reachable state rather than only the initial state):
   - `sym_check::evaluate_property_add_with_config(dtmc, property, config)`
   - `sym_check::evaluate_mdp_property_add_with_config(mdp, property, config)`
+  - `sym_check::evaluate_csg_property_add_with_config(csg, property, config)`
   - Callers must root the returned `AddNode` across subsequent Sylvan calls (for example, via `protected_add!`).
 
 ### CLI Flags
@@ -82,6 +98,7 @@ Default values (`CheckConfig::default()`):
 In [`src/main.rs`](../src/main.rs), `CheckConfig` can be controlled directly from the CLI:
 - `--no-restrict`: sets `use_restrict = false` (useful for debugging or benchmarking the speedup of `restrict` without recompiling).
 - `--verify`: sets `check_invariants = true` even in `--release` builds (in debug builds `check_invariants` is already enabled by default).
+- `--no-parallel-lp`: sets `parallel_lp = false` for sequential CSG `hybridVal` LP solving.
 
 Example:
 ```bash

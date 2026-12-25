@@ -463,4 +463,141 @@ mod tests {
         );
         assert_eq!(exists_all.get(), dd::bdd_one());
     }
+
+    #[test]
+    fn bdd_implies_and_forall_abstract_match_fused_variant() {
+        let mut mgr = DDManager::new();
+        let x0 = mgr.new_var();
+        let x1 = mgr.new_var();
+        let x2 = mgr.new_var();
+
+        protected_bdd!(b0, dd::bdd_var(&mgr, x0));
+        protected_bdd!(b1, dd::bdd_var(&mgr, x1));
+        protected_bdd!(b2, dd::bdd_var(&mgr, x2));
+        protected_bdd!(a, dd::bdd_or(b0.get(), b1.get()));
+        protected_bdd!(b, dd::bdd_and(b0.get(), b2.get()));
+
+        crate::protected_var_set!(vars_12, dd::var_set_from_indices(&[x1, x2]));
+        crate::protected_var_set!(empty, dd::var_set_empty());
+
+        for vars in [vars_12.get(), empty.get()] {
+            protected_bdd!(imp, dd::bdd_implies(a.get(), b.get()));
+            protected_bdd!(unfused, dd::bdd_forall_abstract(imp.get(), vars));
+            protected_bdd!(
+                fused,
+                dd::bdd_implies_then_forallabs(a.get(), b.get(), vars)
+            );
+            assert_eq!(unfused.get(), fused.get());
+        }
+    }
+
+    #[test]
+    fn add_builtins_and_zero_div_zero_and_inf_abstraction() {
+        let mut mgr = DDManager::new();
+        let x0 = mgr.new_var();
+        protected_bdd!(b0, dd::bdd_var(&mgr, x0));
+
+        // 0.0 / 0.0 == 0.0
+        protected_add!(z, dd::add_const(0.0));
+        protected_add!(q, dd::add_divide(z.get(), z.get()));
+        assert_eq!(dd::add_value(q.get().0), Some(0.0));
+
+        // min, max, pow, floor
+        protected_add!(a, dd::add_const(2.7));
+        protected_add!(b, dd::add_const(3.0));
+        protected_add!(min_ab, dd::add_min(a.get(), b.get()));
+        protected_add!(max_ab, dd::add_max(a.get(), b.get()));
+        protected_add!(two, dd::add_const(2.0));
+        protected_add!(pow_2_3, dd::add_pow(two.get(), b.get()));
+        protected_add!(fl_a, dd::add_floor(a.get()));
+        assert_eq!(dd::add_value(min_ab.get().0), Some(2.7));
+        assert_eq!(dd::add_value(max_ab.get().0), Some(3.0));
+        assert_eq!(dd::add_value(pow_2_3.get().0), Some(8.0));
+        assert_eq!(dd::add_value(fl_a.get().0), Some(2.0));
+
+        // ±inf sentinels with max/min abstraction alongside 0.0 and negative leaves
+        protected_add!(neg_inf, dd::add_const(f64::NEG_INFINITY));
+        protected_add!(pos_inf, dd::add_const(f64::INFINITY));
+        protected_add!(neg_one, dd::add_const(-1.0));
+        protected_add!(f_max, dd::add_ite(b0.get(), neg_one.get(), neg_inf.get()));
+        protected_add!(f_min, dd::add_ite(b0.get(), z.get(), pos_inf.get()));
+
+        crate::protected_var_set!(v0, dd::var_set_from_indices(&[x0]));
+        protected_add!(res_max, dd::add_max_abstract(f_max.get(), v0.get()));
+        protected_add!(res_min, dd::add_min_abstract(f_min.get(), v0.get()));
+        assert_eq!(dd::add_value(res_max.get().0), Some(-1.0));
+        assert_eq!(dd::add_value(res_min.get().0), Some(0.0));
+    }
+
+    #[test]
+    fn lace_parallel_for_computes_deterministically() {
+        let _mgr = DDManager::new();
+        let n = 257usize;
+        let out: Vec<std::sync::atomic::AtomicUsize> = (0..n)
+            .map(|_| std::sync::atomic::AtomicUsize::new(0))
+            .collect();
+        dd::lace_parallel_for(n, 1, |i| {
+            out[i].store(i * i + 7, std::sync::atomic::Ordering::Relaxed);
+        });
+        for (i, slot) in out.iter().enumerate() {
+            assert_eq!(slot.load(std::sync::atomic::Ordering::Relaxed), i * i + 7);
+        }
+    }
+
+    #[test]
+    fn hybrid_val_action_root_extraction_and_parallel_substitution() {
+        use std::collections::HashMap;
+
+        let mut mgr = DDManager::new();
+        // State variable s0 above action variables a0, a1.
+        let s0 = mgr.new_var();
+        let a0 = mgr.new_var();
+        let a1 = mgr.new_var();
+
+        protected_bdd!(bs0, dd::bdd_var(&mgr, s0));
+        protected_bdd!(ba0, dd::bdd_var(&mgr, a0));
+        protected_bdd!(ba1, dd::bdd_var(&mgr, a1));
+
+        protected_add!(neg_inf, dd::add_const(f64::NEG_INFINITY));
+        protected_add!(v02, dd::add_const(0.2));
+        protected_add!(v08, dd::add_const(0.8));
+
+        // State s0=1: sub-ADD depends on a0 only (a1 skipped -> both a1=0 and a1=1 valid!).
+        // a0=0 -> 0.2, a0=1 -> 0.8 (if a1=1) else -inf.
+        protected_add!(a0_high, dd::add_ite(ba1.get(), v08.get(), neg_inf.get()));
+        protected_add!(sub_s1, dd::add_ite(ba0.get(), a0_high.get(), v02.get()));
+        // State s0=0: sentinel (-inf) everywhere (irrelevant state -> must become 0.0).
+        protected_add!(z_sent, dd::add_ite(bs0.get(), sub_s1.get(), neg_inf.get()));
+
+        let roots = dd::add_find_action_roots(z_sent.get(), a0);
+        assert_eq!(roots, vec![sub_s1.get()]);
+
+        let mut entries = Vec::new();
+        dd::add_extract_action_entries(roots[0], &[a0, a1], neg_inf.get(), &mut entries);
+        // Expected masks (a0 is bit 1, a1 is bit 0):
+        // (0, 0) -> 0b00 -> 0.2
+        // (0, 1) -> 0b01 -> 0.2 (a1 skipped on a0=0 branch)
+        // (1, 1) -> 0b11 -> 0.8 ((1, 0) pruned as -inf)
+        assert_eq!(entries, vec![(0b00, 0.2), (0b01, 0.2), (0b11, 0.8)]);
+
+        // Substitute first with 0.65, then again on the SAME AddNode with 0.42 to verify epoch isolation.
+        let mut map1 = HashMap::new();
+        map1.insert(roots[0], 0.65);
+        protected_add!(
+            res1,
+            dd::add_substitute_subtrees(z_sent.get(), &map1, a0, neg_inf.get())
+        );
+        assert!((dd::add_eval_value(&mgr, res1.get(), &[0, 0, 0]) - 0.0).abs() < 1e-12);
+        assert!((dd::add_eval_value(&mgr, res1.get(), &[1, 0, 0]) - 0.65).abs() < 1e-12);
+        assert!((dd::add_eval_value(&mgr, res1.get(), &[1, 1, 1]) - 0.65).abs() < 1e-12);
+
+        let mut map2 = HashMap::new();
+        map2.insert(roots[0], 0.42);
+        protected_add!(
+            res2,
+            dd::add_substitute_subtrees(z_sent.get(), &map2, a0, neg_inf.get())
+        );
+        assert!((dd::add_eval_value(&mgr, res2.get(), &[0, 0, 0]) - 0.0).abs() < 1e-12);
+        assert!((dd::add_eval_value(&mgr, res2.get(), &[1, 0, 0]) - 0.42).abs() < 1e-12);
+    }
 }

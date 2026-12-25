@@ -601,10 +601,12 @@ mod tests {
         let on = CheckConfig {
             use_restrict: true,
             check_invariants: true,
+            parallel_lp: true,
         };
         let off = CheckConfig {
             use_restrict: false,
             check_invariants: true,
+            parallel_lp: true,
         };
 
         let properties = dtmc.ast.properties.clone();

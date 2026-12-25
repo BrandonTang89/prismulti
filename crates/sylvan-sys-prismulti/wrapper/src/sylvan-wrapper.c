@@ -17,6 +17,34 @@ int Lace_is_worker(void) {
     return lace_is_worker();
 }
 
+struct lace_par_for_ctx {
+    size_t grain;
+    lace_for_cb cb;
+    const void *user_ctx;
+};
+
+VOID_TASK_3(lace_parallel_for_rec, size_t, start, size_t, end, const struct lace_par_for_ctx *, pctx) {
+    size_t len = end - start;
+    if (len <= pctx->grain) {
+        for (size_t i = start; i < end; i++) {
+            pctx->cb(i, pctx->user_ctx);
+        }
+        return;
+    }
+    size_t mid = start + len / 2;
+    SPAWN(lace_parallel_for_rec, start, mid, pctx);
+    CALL(lace_parallel_for_rec, mid, end, pctx);
+    SYNC(lace_parallel_for_rec);
+}
+
+void Lace_parallel_for(size_t start, size_t end, size_t grain, lace_for_cb cb, const void *ctx) {
+    if (start >= end) {
+        return;
+    }
+    struct lace_par_for_ctx pctx = { grain == 0 ? 1 : grain, cb, ctx };
+    RUN(lace_parallel_for_rec, start, end, &pctx);
+}
+
 /* Sylvan common */
 void Sylvan_set_limits(size_t memory_cap, int table_ratio, int initial_ratio) {
     sylvan_set_limits(memory_cap, table_ratio, initial_ratio);
@@ -145,6 +173,14 @@ MTBDD Sylvan_mtbdd_times(MTBDD a, MTBDD b) {
     return mtbdd_times(a, b);
 }
 
+MTBDD Sylvan_mtbdd_min(MTBDD a, MTBDD b) {
+    return mtbdd_min(a, b);
+}
+
+MTBDD Sylvan_mtbdd_max(MTBDD a, MTBDD b) {
+    return mtbdd_max(a, b);
+}
+
 MTBDD Sylvan_mtbdd_ite(MTBDD f, MTBDD g, MTBDD h) {
     return mtbdd_ite(f, g, h);
 }
@@ -155,6 +191,10 @@ MTBDD Sylvan_mtbdd_apply(MTBDD a, MTBDD b, mtbdd_apply_op op) {
 
 MTBDD Sylvan_mtbdd_applyp(MTBDD a, MTBDD b, size_t p, mtbdd_applyp_op op, uint64_t opid) {
     return mtbdd_applyp(a, b, p, op, opid);
+}
+
+MTBDD Sylvan_mtbdd_uapply(MTBDD dd, mtbdd_uapply_op op, size_t param) {
+    return mtbdd_uapply(dd, op, param);
 }
 
 MTBDD Sylvan_mtbdd_abstract_plus(MTBDD dd, MTBDD v) {
