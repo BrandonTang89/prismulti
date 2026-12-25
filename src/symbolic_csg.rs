@@ -40,6 +40,12 @@ pub struct SymbolicCSG {
     /// Transition ADD `T(s, a_1, ..., a_n, s')` in `[0, 1]`.
     transitions: ProtectedAddSlot,
 
+    /// Per-reward-structure state reward ADDs `R^r_state(s)` (masked to `reachable`).
+    state_rewards: Vec<ProtectedAddSlot>,
+
+    /// Per-reward-structure transition reward ADDs `R^r_trans(s, a)` (masked to `avail`).
+    trans_rewards: Vec<ProtectedAddSlot>,
+
     // == Derived after reachability filtering ==
     /// 0-1 BDD support `T_01(s, a, s') = (T(s, a, s') > 0)`.
     transitions_01: OnceCell<ProtectedBddSlot>,
@@ -82,6 +88,8 @@ impl SymbolicCSG {
             all_act_var_indices: Vec::new(),
             all_act_var_set: ProtectedVarSetSlot::default(),
             transitions: ProtectedAddSlot::default(),
+            state_rewards: Vec::new(),
+            trans_rewards: Vec::new(),
             transitions_01: OnceCell::new(),
             avail: OnceCell::new(),
             state,
@@ -98,6 +106,39 @@ impl SymbolicCSG {
     #[inline]
     pub(crate) fn set_transitions(&mut self, transitions: AddNode) {
         self.transitions.set(transitions);
+    }
+
+    /// Number of reward structures defined on this CSG.
+    #[inline]
+    pub fn num_reward_structs(&self) -> usize {
+        self.state_rewards.len()
+    }
+
+    /// Returns the state reward ADD `R^idx_state(s)` for reward structure `idx`.
+    #[inline]
+    pub fn state_rewards(&self, idx: usize) -> AddNode {
+        self.state_rewards[idx].get()
+    }
+
+    /// Returns the transition reward ADD `R^idx_trans(s, a)` for reward structure `idx`.
+    #[inline]
+    pub fn trans_rewards(&self, idx: usize) -> AddNode {
+        self.trans_rewards[idx].get()
+    }
+
+    /// Replaces the protected per-structure state and transition reward ADDs.
+    pub(crate) fn set_rewards(
+        &mut self,
+        state_rewards: Vec<ProtectedAddSlot>,
+        trans_rewards: Vec<ProtectedAddSlot>,
+    ) {
+        assert_eq!(
+            state_rewards.len(),
+            trans_rewards.len(),
+            "state and transition reward structure counts must match"
+        );
+        self.state_rewards = state_rewards;
+        self.trans_rewards = trans_rewards;
     }
 
     /// Returns the Sylvan variable set over player `player`'s action variables `Act_p`.
@@ -214,6 +255,28 @@ impl SymbolicCSG {
         self.avail
             .set(ProtectedBddSlot::new(avail_bdd.get()))
             .expect("Availability BDD should only be set once");
+
+        // Mask state rewards to reachable states and transition rewards to available (s, a) pairs.
+        for (idx, slot) in self.state_rewards.iter_mut().enumerate() {
+            let filtered = dd::add_mask(slot.get(), reachable);
+            slot.set(filtered);
+            let stats = dd::add_leaf_stats(slot.get());
+            assert!(
+                !stats.has_non_finite,
+                "CSG state reward structure #{} contains non-finite values on reachable states",
+                idx + 1
+            );
+        }
+        for (idx, slot) in self.trans_rewards.iter_mut().enumerate() {
+            let filtered = dd::add_mask(slot.get(), avail_bdd.get());
+            slot.set(filtered);
+            let stats = dd::add_leaf_stats(slot.get());
+            assert!(
+                !stats.has_non_finite,
+                "CSG transition reward structure #{} contains non-finite values on available actions",
+                idx + 1
+            );
+        }
     }
 
     /// Returns the cached filtered 0-1 transition relation `T_01(s, a, s')`.
@@ -284,6 +347,23 @@ impl SymbolicCSG {
             stats.terminal_count,
             stats.minterms
         ));
+        if !self.info.reward_struct_names.is_empty() {
+            let names: Vec<String> = self
+                .info
+                .reward_struct_names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| match n {
+                    Some(name) => format!("\"{name}\""),
+                    None => format!("#{}", i + 1),
+                })
+                .collect();
+            desc.push(format!(
+                "Reward structures ({}): {:?}\n",
+                names.len(),
+                names
+            ));
+        }
         desc
     }
 }

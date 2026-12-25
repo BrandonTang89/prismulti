@@ -39,7 +39,7 @@ fn assert_close(actual: f64, expected: f64, eps: f64, context: &str) {
 fn eval_prob(mdp: &mut SymbolicMDP, prop: &MDPProperty) -> f64 {
     match evaluate_mdp_property_at_initial_state(mdp, prop).expect("MDP property checking failed") {
         PropertyEvaluation::Probability(v) => v,
-        PropertyEvaluation::Unsupported(reason) => panic!("Expected probability, got: {reason}"),
+        other => panic!("Expected probability, got {other:?}"),
     }
 }
 
@@ -410,6 +410,6 @@ Rmax=? [ F (s=1) ]
         PropertyEvaluation::Unsupported(reason) => {
             assert_eq!(reason, "Reward properties are not supported yet");
         }
-        PropertyEvaluation::Probability(v) => panic!("Expected unsupported, got {v}"),
+        other => panic!("Expected unsupported, got {other:?}"),
     }
 }

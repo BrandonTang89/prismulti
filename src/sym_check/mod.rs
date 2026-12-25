@@ -43,7 +43,7 @@ use crate::{protected_add, protected_bdd};
 pub(crate) const INVARIANT_TOLERANCE_MULTIPLIER: f64 = 10.0;
 
 /// Runtime configuration for symbolic model checking.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CheckConfig {
     /// Apply Coudert-Madre `(MT)BDD` `restrict` optimizations inside hot loops.
     pub use_restrict: bool,
@@ -51,6 +51,8 @@ pub struct CheckConfig {
     pub check_invariants: bool,
     /// Solve distinct matrix-game sub-ADD roots in parallel on Lace workers in CSG `hybridVal`.
     pub parallel_lp: bool,
+    /// Sup-norm convergence tolerance for iterative solvers (default `dd::epsilon()` = `1e-10`).
+    pub epsilon: f64,
 }
 
 impl Default for CheckConfig {
@@ -59,6 +61,7 @@ impl Default for CheckConfig {
             use_restrict: true,
             check_invariants: cfg!(debug_assertions),
             parallel_lp: true,
+            epsilon: dd::epsilon(),
         }
     }
 }
@@ -68,7 +71,9 @@ impl Default for CheckConfig {
 pub enum PropertyEvaluation {
     /// Computed probability value at the unique initial state.
     Probability(f64),
-    /// Property kind is parsed but not yet implemented (e.g., reward queries).
+    /// Computed expected reward value at the unique initial state (may be `f64::INFINITY`).
+    Reward(f64),
+    /// Property kind is parsed but not yet implemented.
     Unsupported(&'static str),
 }
 

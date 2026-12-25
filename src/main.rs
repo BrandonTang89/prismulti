@@ -1,8 +1,10 @@
 use std::collections::HashMap;
+use std::time::Instant;
 
 use clap::{Parser, ValueEnum};
 use prismulti::analyze::{analyse_csg, analyse_dtmc, analyse_mdp};
 use prismulti::ast::Expr;
+use prismulti::dd_manager::dd;
 use prismulti::parser::{
     parse_csg, parse_csg_props, parse_dtmc, parse_dtmc_props, parse_mdp, parse_mdp_props,
 };
@@ -65,6 +67,10 @@ struct Args {
     /// Disable parallel matrix-game LP solving across Lace workers in CSG hybridVal.
     #[arg(long)]
     no_parallel_lp: bool,
+
+    /// Sup-norm convergence tolerance for iterative solvers (default: 1e-10).
+    #[arg(long)]
+    epsilon: Option<f64>,
 }
 
 fn parse_const_arg(input: &str) -> anyhow::Result<HashMap<String, String>> {
@@ -213,10 +219,20 @@ fn main() {
         None
     };
 
+    let epsilon = match args.epsilon {
+        Some(eps) if eps.is_finite() && eps > 0.0 => eps,
+        Some(eps) => {
+            eprintln!("Invalid --epsilon value '{eps}': expected a finite positive number.");
+            return;
+        }
+        None => dd::epsilon(),
+    };
+
     let check_config = CheckConfig {
         use_restrict: !args.no_restrict,
         check_invariants: args.verify || cfg!(debug_assertions),
         parallel_lp: !args.no_parallel_lp,
+        epsilon,
     };
 
     match args.model_type {
@@ -253,9 +269,12 @@ fn main() {
                 }
             };
 
+            let constr_start = Instant::now();
             let mut symbolic_dtmc = prismulti::constr_symbolic::build_symbolic_dtmc(ast, info);
+            let constr_secs = constr_start.elapsed().as_secs_f64();
 
             println!("Symbolic DTMC:\n  {}", symbolic_dtmc.describe().join("  "));
+            println!("Model construction time: {:.6} seconds", constr_secs);
 
             if symbolic_dtmc.ast.properties.is_empty() {
                 info!("No properties found; skipping model checking");
@@ -280,13 +299,18 @@ fn main() {
                 let prop_number = prop_idx + 1;
                 let property = symbolic_dtmc.ast.properties[prop_idx].clone();
                 info!("Checking property #{}: {}", prop_number, property);
-                match evaluate_property_at_initial_state_with_config(
+                let check_start = Instant::now();
+                let eval_res = evaluate_property_at_initial_state_with_config(
                     &mut symbolic_dtmc,
                     &property,
                     check_config,
-                ) {
-                    Ok(PropertyEvaluation::Probability(value)) => {
+                );
+                let check_secs = check_start.elapsed().as_secs_f64();
+                match eval_res {
+                    Ok(PropertyEvaluation::Probability(value))
+                    | Ok(PropertyEvaluation::Reward(value)) => {
                         println!("  {}. {} = {}", prop_number, property, value);
+                        println!("Model checking time: {:.6} seconds", check_secs);
                     }
                     Ok(PropertyEvaluation::Unsupported(reason)) => {
                         println!("  {}. {} = unsupported ({})", prop_number, property, reason);
@@ -331,9 +355,12 @@ fn main() {
                 }
             };
 
+            let constr_start = Instant::now();
             let mut symbolic_mdp = prismulti::constr_symbolic::build_symbolic_mdp(ast, info);
+            let constr_secs = constr_start.elapsed().as_secs_f64();
 
             println!("Symbolic MDP:\n  {}", symbolic_mdp.describe().join("  "));
+            println!("Model construction time: {:.6} seconds", constr_secs);
 
             if symbolic_mdp.ast.properties.is_empty() {
                 info!("No properties found; skipping model checking");
@@ -358,13 +385,18 @@ fn main() {
                 let prop_number = prop_idx + 1;
                 let property = symbolic_mdp.ast.properties[prop_idx].clone();
                 info!("Checking property #{}: {}", prop_number, property);
-                match evaluate_mdp_property_at_initial_state_with_config(
+                let check_start = Instant::now();
+                let eval_res = evaluate_mdp_property_at_initial_state_with_config(
                     &mut symbolic_mdp,
                     &property,
                     check_config,
-                ) {
-                    Ok(PropertyEvaluation::Probability(value)) => {
+                );
+                let check_secs = check_start.elapsed().as_secs_f64();
+                match eval_res {
+                    Ok(PropertyEvaluation::Probability(value))
+                    | Ok(PropertyEvaluation::Reward(value)) => {
                         println!("  {}. {} = {}", prop_number, property, value);
+                        println!("Model checking time: {:.6} seconds", check_secs);
                     }
                     Ok(PropertyEvaluation::Unsupported(reason)) => {
                         println!("  {}. {} = unsupported ({})", prop_number, property, reason);
@@ -422,9 +454,12 @@ fn main() {
                 }
             };
 
+            let constr_start = Instant::now();
             let mut symbolic_csg = prismulti::constr_symbolic::build_symbolic_csg(ast, info);
+            let constr_secs = constr_start.elapsed().as_secs_f64();
 
             println!("Symbolic CSG:\n  {}", symbolic_csg.describe().join("  "));
+            println!("Model construction time: {:.6} seconds", constr_secs);
 
             if symbolic_csg.ast.properties.is_empty() {
                 info!("No properties found; skipping model checking");
@@ -449,13 +484,18 @@ fn main() {
                 let prop_number = prop_idx + 1;
                 let property = symbolic_csg.ast.properties[prop_idx].clone();
                 info!("Checking property #{}: {}", prop_number, property);
-                match evaluate_csg_property_at_initial_state_with_config(
+                let check_start = Instant::now();
+                let eval_res = evaluate_csg_property_at_initial_state_with_config(
                     &mut symbolic_csg,
                     &property,
                     check_config,
-                ) {
-                    Ok(PropertyEvaluation::Probability(value)) => {
+                );
+                let check_secs = check_start.elapsed().as_secs_f64();
+                match eval_res {
+                    Ok(PropertyEvaluation::Probability(value))
+                    | Ok(PropertyEvaluation::Reward(value)) => {
                         println!("  {}. {} = {}", prop_number, property, value);
+                        println!("Model checking time: {:.6} seconds", check_secs);
                     }
                     Ok(PropertyEvaluation::Unsupported(reason)) => {
                         println!("  {}. {} = unsupported ({})", prop_number, property, reason);

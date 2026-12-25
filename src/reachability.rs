@@ -15,25 +15,26 @@ use crate::symbolic_dtmc::SymbolicDTMC;
 use crate::symbolic_mdp::SymbolicMDP;
 use crate::symbolic_state_space::SymbolicStateSpace;
 
-/// Forward BFS reachability over a 0-1 transition relation `R_01(s, s')`.
+/// Forward frontier-BFS reachability over a 0-1 transition relation `R_01(s, s')`.
 fn compute_reachable_bfs(
     state: &SymbolicStateSpace,
     init: BddNode,
     trans_rel_01: BddNode,
 ) -> (BddNode, usize) {
     protected_bdd!(reachable, init);
-    protected_bdd!(old);
+    protected_bdd!(frontier, init);
     protected_bdd!(image_next);
     protected_bdd!(image_curr);
+    protected_bdd!(not_reachable);
+    protected_bdd!(new_states);
 
     let mut iterations = 0usize;
 
     loop {
         iterations += 1;
-        old.replace(reachable.get());
 
         image_next.replace(dd::bdd_and_then_existsabs(
-            old.get(),
+            frontier.get(),
             trans_rel_01,
             state.curr_var_set(),
         ));
@@ -41,12 +42,14 @@ fn compute_reachable_bfs(
             image_next.get(),
             state.curr_to_next_map(),
         ));
-        let new_reachable = dd::bdd_or(old.get(), image_curr.get());
+        not_reachable.replace(dd::bdd_not(reachable.get()));
+        new_states.replace(dd::bdd_and(image_curr.get(), not_reachable.get()));
 
-        reachable.set(new_reachable);
-        if new_reachable == old.get() {
+        if new_states.get() == dd::bdd_zero() {
             break;
         }
+        reachable.set(dd::bdd_or(reachable.get(), new_states.get()));
+        frontier.replace(new_states.get());
     }
 
     (reachable.get(), iterations)

@@ -102,6 +102,30 @@ pub struct BasicAst {
     pub labels: Vec<LabelDecl>,
     /// Named expression macro `formula` declarations (expanded before module renaming).
     pub formulas: Vec<FormulaDecl>,
+    /// Named or unnamed `rewards ... endrewards` structures in source order.
+    pub rewards: Vec<RewardStructDecl>,
+}
+
+/// One state or transition reward entry inside a `rewards ... endrewards` block.
+#[derive(Clone, Debug)]
+pub struct RewardItem {
+    /// `None` for state rewards (`guard : reward;`);
+    /// `Some(vec![])` for unlabeled transition rewards (`[] guard : reward;`, all actions);
+    /// `Some(actions)` for labeled transition rewards (`[a1, ...] guard : reward;`).
+    pub actions: Option<Vec<String>>,
+    /// Boolean guard expression over current-state variables.
+    pub guard: Box<Expr>,
+    /// Numeric reward expression over current-state variables.
+    pub reward: Box<Expr>,
+}
+
+/// Named or unnamed `rewards ["name"] ... endrewards` structure.
+#[derive(Clone, Debug)]
+pub struct RewardStructDecl {
+    /// Optional reward structure name (`None` for unnamed `rewards ... endrewards`).
+    pub name: Option<String>,
+    /// Reward entries in declaration order.
+    pub items: Vec<RewardItem>,
 }
 
 /// Formula macro declaration (`formula name = expr;`).
@@ -260,6 +284,8 @@ pub enum BuiltinFunc {
     Pow,
     /// Floor to integer (`floor(x)`).
     Floor,
+    /// Euclidean integer modulo (`mod(a, b)`).
+    Mod,
 }
 
 /// Unary operators.
@@ -353,6 +379,32 @@ pub enum Coalition {
     Resolved(Vec<usize>),
 }
 
+/// Selector for a model reward structure inside a `R{...}` query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RewardStructRef {
+    /// Default (first) reward structure (`Rmax=?`, `Rmin=?`).
+    Default,
+    /// Named reward structure (`R{"name"}max=?`).
+    Name(String),
+    /// 1-based reward structure index (`R{1}max=?`).
+    Index(usize),
+    /// Resolved 0-based index into `BasicAst::rewards` (populated by `analyse_csg`).
+    Resolved(usize),
+}
+
+/// Reward objective inside a zero-sum CSG `R{...}max/min=? [...]` query.
+#[derive(Clone, Debug)]
+pub enum RewardFormula {
+    /// Instantaneous state reward at step `k` (`I=k`).
+    Instantaneous(Box<Expr>),
+    /// Step-bounded cumulative reward over `k` steps (`C<=k`).
+    BoundedCumulative(Box<Expr>),
+    /// Unbounded total cumulative reward (`C`) — parsed, currently reported unsupported.
+    TotalCumulative,
+    /// Expected reachability reward until `phi` (`F phi`, `+inf` if target not reached).
+    Reachability(Box<Expr>),
+}
+
 /// Supported (and gracefully recognized unsupported) CSG property query kinds.
 #[derive(Clone, Debug)]
 pub enum CSGProperty {
@@ -370,8 +422,24 @@ pub enum CSGProperty {
         /// Path formula.
         path: PathFormula,
     },
-    /// Zero-sum reward query (`<<C>> R{...}max/min=? [...]`, parsed and reported unsupported).
-    RewardQuery(String),
+    /// Maximum zero-sum expected reward query (`<<C>> R{r}max=? [rho]`).
+    MaxRewardQuery {
+        /// Coalition aiming to maximize the expected reward.
+        coalition: Coalition,
+        /// Target reward structure selector.
+        reward_struct: RewardStructRef,
+        /// Reward objective (`I=k`, `C<=k`, `F phi`, or `C`).
+        formula: RewardFormula,
+    },
+    /// Minimum zero-sum expected reward query (`<<C>> R{r}min=? [rho]`).
+    MinRewardQuery {
+        /// Coalition aiming to minimize the expected reward.
+        coalition: Coalition,
+        /// Target reward structure selector.
+        reward_struct: RewardStructRef,
+        /// Reward objective (`I=k`, `C<=k`, `F phi`, or `C`).
+        formula: RewardFormula,
+    },
     /// Nonzero-sum equilibrium query (`<<c1:c2>> ...`, parsed and reported unsupported).
     NonZeroSumQuery(String),
 }
@@ -467,6 +535,29 @@ impl std::fmt::Display for BuiltinFunc {
             BuiltinFunc::Max => write!(f, "max"),
             BuiltinFunc::Pow => write!(f, "pow"),
             BuiltinFunc::Floor => write!(f, "floor"),
+            BuiltinFunc::Mod => write!(f, "mod"),
+        }
+    }
+}
+
+impl std::fmt::Display for RewardStructRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RewardStructRef::Default => Ok(()),
+            RewardStructRef::Name(name) => write!(f, "{{\"{name}\"}}"),
+            RewardStructRef::Index(idx) => write!(f, "{{{idx}}}"),
+            RewardStructRef::Resolved(idx) => write!(f, "{{{}}}", idx + 1),
+        }
+    }
+}
+
+impl std::fmt::Display for RewardFormula {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RewardFormula::Instantaneous(k) => write!(f, "I={k}"),
+            RewardFormula::BoundedCumulative(k) => write!(f, "C<={k}"),
+            RewardFormula::TotalCumulative => write!(f, "C"),
+            RewardFormula::Reachability(phi) => write!(f, "F {phi}"),
         }
     }
 }
@@ -567,7 +658,17 @@ impl std::fmt::Display for CSGProperty {
             CSGProperty::MinProbQuery { coalition, path } => {
                 write!(f, "{coalition} Pmin=? [{path}]")
             }
-            CSGProperty::RewardQuery(raw) | CSGProperty::NonZeroSumQuery(raw) => write!(f, "{raw}"),
+            CSGProperty::MaxRewardQuery {
+                coalition,
+                reward_struct,
+                formula,
+            } => write!(f, "{coalition} R{reward_struct}max=? [{formula}]"),
+            CSGProperty::MinRewardQuery {
+                coalition,
+                reward_struct,
+                formula,
+            } => write!(f, "{coalition} R{reward_struct}min=? [{formula}]"),
+            CSGProperty::NonZeroSumQuery(raw) => write!(f, "{raw}"),
         }
     }
 }

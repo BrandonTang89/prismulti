@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use prismulti::ast::{CSGProperty, Coalition, PlayerRef};
+use prismulti::ast::{CSGProperty, Coalition, PlayerRef, RewardFormula, RewardStructRef};
 use prismulti::parser::{parse_csg, parse_csg_props};
 
 #[test]
@@ -55,6 +55,7 @@ fn parses_all_csg_fixture_prop_files_and_preserves_indices() {
         ("tests/csg/aloha_backoff2.prop", 5, 1, 1, 3),
         ("tests/csg/aloha_backoff3.prop", 9, 2, 2, 5),
         ("tests/csg/robot_coordination2.prop", 7, 2, 1, 4),
+        ("tests/csg/ids.prop", 5, 0, 5, 0),
     ];
 
     for (path, total, expected_prob, expected_rew, expected_nz) in cases {
@@ -78,7 +79,12 @@ fn parses_all_csg_fixture_prop_files_and_preserves_indices() {
             .count();
         let rew_count = props
             .iter()
-            .filter(|p| matches!(p, CSGProperty::RewardQuery(_)))
+            .filter(|p| {
+                matches!(
+                    p,
+                    CSGProperty::MaxRewardQuery { .. } | CSGProperty::MinRewardQuery { .. }
+                )
+            })
             .count();
         let nz_count = props
             .iter()
@@ -157,4 +163,95 @@ fn parses_coalition_forms_formulas_builtins_and_primed_rhs() {
         }
         other => panic!("unexpected prop[3]: {other:?}"),
     }
+}
+
+#[test]
+fn parses_csg_reward_blocks_and_structured_reward_queries() {
+    let reward_models: &[(&str, &[Option<&str>])] = &[
+        (
+            "tests/csg/csg_rock_paper_scissors.prism",
+            &[Some("utility1"), Some("utility2")],
+        ),
+        (
+            "tests/csg/rps2.prism",
+            &[Some("utility1"), Some("utility2")],
+        ),
+        ("tests/csg/jamming4.prism", &[Some("rew")]),
+        ("tests/csg/aloha_backoff3.prism", &[Some("time")]),
+        (
+            "tests/csg/robot_coordination2.prism",
+            &[Some("time1"), Some("time2")],
+        ),
+        (
+            "tests/csg/ids_simple.prism",
+            &[Some("damage"), Some("i_damage")],
+        ),
+        ("tests/csg/power_control2.prism", &[Some("r1"), Some("r2")]),
+        (
+            "tests/csg/public_good_game2.prism",
+            &[Some("r1i"), Some("r2i"), Some("done1"), Some("done2")],
+        ),
+    ];
+
+    for &(path, expected_names) in reward_models {
+        let src = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        let ast = parse_csg(&src).unwrap_or_else(|e| panic!("parse {path}: {e}"));
+        let actual_names: Vec<Option<&str>> =
+            ast.rewards.iter().map(|r| r.name.as_deref()).collect();
+        assert_eq!(
+            actual_names, expected_names,
+            "reward structure names mismatch in {path}"
+        );
+        for rew in &ast.rewards {
+            assert!(!rew.items.is_empty(), "empty reward struct in {path}");
+        }
+    }
+
+    // Verify csg_rock_paper_scissors has both state (actions=None) and transition rewards.
+    let rps_src = fs::read_to_string("tests/csg/csg_rock_paper_scissors.prism").expect("read");
+    let rps_ast = parse_csg(&rps_src).expect("parse");
+    assert!(rps_ast.rewards[0].items.iter().any(|i| i.actions.is_none()));
+    assert!(rps_ast.rewards[0].items.iter().any(|i| i.actions.is_some()));
+
+    // Verify all CSG reward query syntaxes (named, 1-based index, default, I=k, C<=k, F phi, C).
+    let prop_src = r#"
+        <<p1>> R{"utility1"}max=? [ I=3 ]
+        <<p1>> R{2}min=? [ C<=5 ]
+        <<p1, p2>> Rmax=? [ F win=1 ]
+        <<p1>> Rmin=? [ C ]
+    "#;
+    let (_consts, props) = parse_csg_props(prop_src).expect("parse CSG reward query forms");
+    assert_eq!(props.len(), 4);
+    assert!(matches!(
+        &props[0],
+        CSGProperty::MaxRewardQuery {
+            reward_struct: RewardStructRef::Name(n),
+            formula: RewardFormula::Instantaneous(_),
+            ..
+        } if n == "utility1"
+    ));
+    assert!(matches!(
+        &props[1],
+        CSGProperty::MinRewardQuery {
+            reward_struct: RewardStructRef::Index(2),
+            formula: RewardFormula::BoundedCumulative(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &props[2],
+        CSGProperty::MaxRewardQuery {
+            reward_struct: RewardStructRef::Default,
+            formula: RewardFormula::Reachability(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &props[3],
+        CSGProperty::MinRewardQuery {
+            reward_struct: RewardStructRef::Default,
+            formula: RewardFormula::TotalCumulative,
+            ..
+        }
+    ));
 }

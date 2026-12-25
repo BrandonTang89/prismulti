@@ -93,6 +93,8 @@ pub struct CSGModelInfo {
     pub player_actions: Vec<Vec<String>>,
     /// Explicit action name -> `(owner_player_idx, 1-based local_action_idx)`.
     pub action_owner_and_idx: HashMap<String, (usize, usize)>,
+    /// Reward structure names in declaration order (`None` for unnamed structures).
+    pub reward_struct_names: Vec<Option<String>>,
 }
 
 impl Deref for CSGModelInfo {
@@ -283,6 +285,81 @@ pub fn analyse_csg(
         }
     }
 
+    // Pass 2b: Validate and normalize CSG reward structures.
+    let mut reward_struct_names: Vec<Option<String>> =
+        Vec::with_capacity(model.basic.rewards.len());
+    let mut seen_reward_names: HashSet<String> = HashSet::new();
+    for (rew_idx, rew_struct) in model.basic.rewards.iter_mut().enumerate() {
+        let rew_label = match &rew_struct.name {
+            Some(name) => {
+                if !seen_reward_names.insert(name.clone()) {
+                    bail!("Duplicate reward structure declaration '\"{}\"'.", name);
+                }
+                format!("\"{}\"", name)
+            }
+            None => format!("#{}", rew_idx + 1),
+        };
+        reward_struct_names.push(rew_struct.name.clone());
+
+        for item in &mut rew_struct.items {
+            if let Some(actions) = &item.actions {
+                let mut seen_players: HashSet<usize> = HashSet::new();
+                for action in actions {
+                    let Some(&(owner, _)) = action_owner_and_idx.get(action) else {
+                        bail!(
+                            "Action '{}' in reward structure {} is not owned by any player module.",
+                            action,
+                            rew_label
+                        );
+                    };
+                    if !seen_players.insert(owner) {
+                        bail!(
+                            "Reward item in structure {} has multiple actions belonging to player '{}': {:?}",
+                            rew_label,
+                            player_names[owner],
+                            actions
+                        );
+                    }
+                }
+            }
+
+            expand_label_refs_in_box_expr(&mut item.guard, &labels_by_name)?;
+            expand_label_refs_in_box_expr(&mut item.reward, &labels_by_name)?;
+            ensure_no_primed_idents(
+                &item.guard,
+                &format!("In guard of reward structure {}", rew_label),
+            )?;
+            ensure_no_primed_idents(
+                &item.reward,
+                &format!("In reward expression of reward structure {}", rew_label),
+            )?;
+            fold_box_expr(&mut item.guard, &constant_values);
+            fold_box_expr(&mut item.reward, &constant_values);
+
+            type_check_expr(&item.guard, &symbol_types)
+                .map_err(|e| anyhow!("In guard of reward structure {}: {}", rew_label, e))?;
+            ensure_type_ok(
+                infer_expr_type(&item.guard, &symbol_types)? == TypeKind::Bool,
+                format!(
+                    "Guard in reward structure {} must have type bool",
+                    rew_label
+                ),
+            )?;
+
+            type_check_expr(&item.reward, &symbol_types)
+                .map_err(|e| anyhow!("In expression of reward structure {}: {}", rew_label, e))?;
+            let rew_ty = infer_expr_type(&item.reward, &symbol_types)?;
+            ensure_type_ok(
+                rew_ty == TypeKind::Int || rew_ty == TypeKind::Float,
+                format!(
+                    "Reward expression in structure {} must be int or float, found {}",
+                    rew_label,
+                    rew_ty.as_str()
+                ),
+            )?;
+        }
+    }
+
     let info = CSGModelInfo {
         basic,
         player_names,
@@ -291,9 +368,10 @@ pub fn analyse_csg(
         non_player_modules,
         player_actions,
         action_owner_and_idx,
+        reward_struct_names,
     };
 
-    // Pass 3: Resolve coalitions and analyze CSG probability properties.
+    // Pass 3: Resolve coalitions, reward structures, and analyze CSG properties.
     for property in &mut model.properties {
         match property {
             CSGProperty::MaxProbQuery { coalition, path }
@@ -305,11 +383,125 @@ pub fn analyse_csg(
                 type_check_path_formula(path, &symbol_types)?;
                 validate_path_formula_semantics(path, &symbol_types)?;
             }
-            CSGProperty::RewardQuery(_) | CSGProperty::NonZeroSumQuery(_) => {}
+            CSGProperty::MaxRewardQuery {
+                coalition,
+                reward_struct,
+                formula,
+            }
+            | CSGProperty::MinRewardQuery {
+                coalition,
+                reward_struct,
+                formula,
+            } => {
+                *coalition = resolve_coalition(coalition, &info)?;
+                *reward_struct = resolve_reward_struct(reward_struct, &info)?;
+                analyze_csg_reward_formula(
+                    formula,
+                    &symbol_types,
+                    &constant_values,
+                    &labels_by_name,
+                    &formulas_by_name,
+                )?;
+            }
+            CSGProperty::NonZeroSumQuery(_) => {}
         }
     }
 
     Ok(info)
+}
+
+fn resolve_reward_struct(
+    rew_ref: &RewardStructRef,
+    info: &CSGModelInfo,
+) -> Result<RewardStructRef> {
+    let count = info.reward_struct_names.len();
+    match rew_ref {
+        RewardStructRef::Default => {
+            if count == 0 {
+                bail!(
+                    "Reward property references default reward structure, but model defines none."
+                );
+            }
+            Ok(RewardStructRef::Resolved(0))
+        }
+        RewardStructRef::Name(name) => {
+            let Some(idx) = info
+                .reward_struct_names
+                .iter()
+                .position(|n| n.as_deref() == Some(name.as_str()))
+            else {
+                bail!("Unknown reward structure '\"{}\"'.", name);
+            };
+            Ok(RewardStructRef::Resolved(idx))
+        }
+        RewardStructRef::Index(one_based) => {
+            if *one_based == 0 || *one_based > count {
+                bail!(
+                    "Reward structure index {} out of range 1..={} (model defines {} reward structure(s)).",
+                    one_based,
+                    count,
+                    count
+                );
+            }
+            Ok(RewardStructRef::Resolved(one_based - 1))
+        }
+        RewardStructRef::Resolved(idx) => {
+            if *idx >= count {
+                bail!(
+                    "Resolved reward structure index {} out of bounds (model has {} reward structures).",
+                    idx,
+                    count
+                );
+            }
+            Ok(RewardStructRef::Resolved(*idx))
+        }
+    }
+}
+
+fn analyze_csg_reward_formula(
+    formula: &mut RewardFormula,
+    symbol_types: &HashMap<String, TypeKind>,
+    constant_values: &HashMap<String, Expr>,
+    labels_by_name: &HashMap<String, Box<Expr>>,
+    formulas_by_name: &HashMap<String, Box<Expr>>,
+) -> Result<()> {
+    let is_inst = matches!(formula, RewardFormula::Instantaneous(_));
+    match formula {
+        RewardFormula::Instantaneous(k) | RewardFormula::BoundedCumulative(k) => {
+            let kind = if is_inst {
+                "Instantaneous reward (I=k)"
+            } else {
+                "Bounded cumulative reward (C<=k)"
+            };
+            expand_formulas_in_box_expr(k, formulas_by_name)?;
+            expand_label_refs_in_box_expr(k, labels_by_name)?;
+            ensure_no_primed_idents(k, &format!("In {kind} bound"))?;
+            fold_box_expr(k, constant_values);
+            type_check_expr(k, symbol_types).map_err(|e| anyhow!("In {kind} bound: {}", e))?;
+            ensure_type_ok(
+                infer_expr_type(k, symbol_types)? == TypeKind::Int,
+                format!("{kind} bound must have type int"),
+            )?;
+            match k.as_ref() {
+                Expr::IntLit(v) if *v >= 0 => Ok(()),
+                Expr::IntLit(v) => bail!("{kind} bound must be non-negative, found {v}"),
+                _ => bail!("{kind} bound must fold to a non-negative integer literal"),
+            }
+        }
+        RewardFormula::Reachability(phi) => {
+            expand_formulas_in_box_expr(phi, formulas_by_name)?;
+            expand_label_refs_in_box_expr(phi, labels_by_name)?;
+            ensure_no_primed_idents(phi, "In reachability reward target")?;
+            fold_box_expr(phi, constant_values);
+            type_check_expr(phi, symbol_types)
+                .map_err(|e| anyhow!("In reachability reward target: {}", e))?;
+            ensure_type_ok(
+                infer_expr_type(phi, symbol_types)? == TypeKind::Bool,
+                "Reachability reward target (F phi) must have type bool",
+            )
+        }
+        RewardFormula::TotalCumulative => Ok(()),
+    }
 }
 
 fn resolve_coalition(coalition: &Coalition, info: &CSGModelInfo) -> Result<Coalition> {
@@ -611,6 +803,24 @@ fn infer_expr_type(expr: &Expr, symbol_types: &HashMap<String, TypeKind>) -> Res
                     }
                     Ok(TypeKind::Int)
                 }
+                BuiltinFunc::Mod => {
+                    if args.len() != 2 {
+                        return Err(err(format!(
+                            "Function 'mod' expects 2 arguments, found {}.",
+                            args.len()
+                        )));
+                    }
+                    let lt = infer_expr_type(&args[0], symbol_types)?;
+                    let rt = infer_expr_type(&args[1], symbol_types)?;
+                    if lt != TypeKind::Int || rt != TypeKind::Int {
+                        return Err(err(format!(
+                            "Type error: 'mod' expects int/int arguments, found {}/{}.",
+                            lt.as_str(),
+                            rt.as_str()
+                        )));
+                    }
+                    Ok(TypeKind::Int)
+                }
             }
         }
     }
@@ -797,6 +1007,17 @@ fn fold_expr(expr: &Expr, constant_values: &HashMap<String, Expr>) -> Expr {
                     Expr::FloatLit(v) => Expr::IntLit(v.floor() as i32),
                     _ => unreachable!(),
                 },
+                BuiltinFunc::Mod if folded_args.len() == 2 => {
+                    match (folded_args[0].as_ref(), folded_args[1].as_ref()) {
+                        (Expr::IntLit(a), Expr::IntLit(b)) if *b != 0 => {
+                            Expr::IntLit(a.rem_euclid(*b))
+                        }
+                        _ => Expr::FuncCall {
+                            func: *func,
+                            args: folded_args,
+                        },
+                    }
+                }
                 _ => Expr::FuncCall {
                     func: *func,
                     args: folded_args,
@@ -1029,6 +1250,14 @@ fn build_and_expand_model_formulas(model: &mut BasicAst) -> Result<HashMap<Strin
     // Expand formulas in label declarations.
     for label in &mut model.labels {
         expand_formulas_in_box_expr(&mut label.expr, &formulas_by_name)?;
+    }
+
+    // Expand formulas in reward structure declarations.
+    for rew_struct in &mut model.rewards {
+        for item in &mut rew_struct.items {
+            expand_formulas_in_box_expr(&mut item.guard, &formulas_by_name)?;
+            expand_formulas_in_box_expr(&mut item.reward, &formulas_by_name)?;
+        }
     }
 
     Ok(formulas_by_name)

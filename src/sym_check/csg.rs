@@ -1,13 +1,18 @@
-//! Hybrid symbolic probabilistic model checking for Concurrent Stochastic Games (CSGs).
+//! Hybrid symbolic probabilistic and reward model checking for Concurrent Stochastic Games (CSGs).
 //!
-//! Evaluates zero-sum two-coalition rPATL probability queries
-//! (`<<C>> Pmax=? [psi]` and `<<C>> Pmin=? [psi]`) following Brandon Tang's thesis
-//! (Chapters 5--6) and PRISM-games' hybrid MTBDD + LP approach:
+//! Evaluates zero-sum two-coalition rPATL probability and expected-reward queries
+//! (`<<C>> Pmax/min=? [psi]` and `<<C>> R{r}max/min=? [rho]`) following Brandon Tang's
+//! thesis (Chapters 5--6) and PRISM-games' hybrid MTBDD + LP approach:
 //! - Next (`X phi`): symbolic matrix-vector multiply + hybrid minimax `val`
 //! - Bounded Until (`phi1 U<=k phi2`): `k`-step minimax Bellman backup with `add_restrict`
 //! - Unbounded Until (`phi1 U phi2`): BDD qualitative precomputations (`prob0_csg` and
 //!   hoisted/`R_Y`-projected `prob1_csg`) + minimax value iteration on `S_?`
 //! - Release & Globally (`R`, `R<=k`, `G`, `G<=k`): zero-sum coalition duality
+//! - Instantaneous Reward (`I=k`): `k`-step minimax backup from `R_state`
+//! - Bounded Cumulative Reward (`C<=k`): `k`-step minimax backup with `R_state` and `R_trans`
+//! - Expected Reachability Reward (`F phi`): `prob1_csg`-based `Inf` precomputation,
+//!   two-phase `R_gamma` upper-bound value iteration (when zero-reward steps exist),
+//!   and post-solve minimax reward Bellman residual verification
 //!
 //! Inside `val_min_max_hybrid`, distinct matrix-game sub-ADD roots are extracted and solved
 //! in parallel across Lace's existing work-stealing thread pool (`dd::lace_parallel_for`),
@@ -16,11 +21,12 @@
 
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
+use std::time::Instant;
 
 use anyhow::{Result, bail};
 use tracing::{debug, info, trace};
 
-use crate::ast::{CSGProperty, Coalition, Expr, PathFormula};
+use crate::ast::{CSGProperty, Coalition, Expr, PathFormula, RewardFormula, RewardStructRef};
 use crate::dd_manager::dd;
 use crate::dd_manager::protected_slot::ProtectedVarSetSlot;
 use crate::dd_manager::{AddNode, BDDVAR, BddNode, VarSet};
@@ -47,6 +53,13 @@ impl OptDir {
         match self {
             OptDir::Min => "Pmin",
             OptDir::Max => "Pmax",
+        }
+    }
+
+    fn rew_label(self) -> &'static str {
+        match self {
+            OptDir::Min => "Rmin",
+            OptDir::Max => "Rmax",
         }
     }
 }
@@ -226,11 +239,12 @@ fn extract_and_solve_action_root(
     let ncols = col_keys.len();
 
     // Fast paths for degenerate 1 x n or m x 1 sub-games (zero matrix allocation).
+    // `+inf` entries are valid in reachability-reward games (`-inf` and `NaN` are not).
     if nrows == 1 {
         let mut best = f64::INFINITY;
         for &(_, val) in &entries {
-            if !val.is_finite() {
-                bail!("Non-finite payoff {val} in CSG action sub-game");
+            if val.is_nan() || val == f64::NEG_INFINITY {
+                bail!("Invalid payoff {val} in CSG action sub-game");
             }
             if val < best {
                 best = val;
@@ -241,8 +255,8 @@ fn extract_and_solve_action_root(
     if ncols == 1 {
         let mut best = f64::NEG_INFINITY;
         for &(_, val) in &entries {
-            if !val.is_finite() {
-                bail!("Non-finite payoff {val} in CSG action sub-game");
+            if val.is_nan() || val == f64::NEG_INFINITY {
+                bail!("Invalid payoff {val} in CSG action sub-game");
             }
             if val > best {
                 best = val;
@@ -812,7 +826,7 @@ fn solve_csg_value_iteration(
         )?);
         sol_prime.replace(dd::add_plus(step.get(), s_yes_add.get()));
 
-        if dd::add_equal_sup_norm(sol.get(), sol_prime.get(), dd::epsilon()) {
+        if dd::add_equal_sup_norm(sol.get(), sol_prime.get(), config.epsilon) {
             info!("CSG value iteration converged in {} iterations", iterations);
             return Ok(sol_prime.get());
         }
@@ -832,7 +846,7 @@ fn verify_csg_unbounded_until_solution(
     config: CheckConfig,
 ) -> Result<()> {
     let reachable = csg.get_reachable_bdd();
-    let tol = INVARIANT_TOLERANCE_MULTIPLIER * dd::epsilon();
+    let tol = INVARIANT_TOLERANCE_MULTIPLIER * config.epsilon;
 
     // 1. State-partition invariants: S_no, S_yes, S_? pairwise disjoint & union == reachable.
     assert_eq!(
@@ -920,6 +934,7 @@ fn check_csg_unbounded_until_probability_add(
     protected_bdd!(s_yes);
     protected_bdd!(s_question);
 
+    let precomp_start = Instant::now();
     if phi2_bdd.get() == dd::bdd_zero() {
         s_no.replace(reachable);
         s_yes.replace(dd::bdd_zero());
@@ -950,6 +965,7 @@ fn check_csg_unbounded_until_probability_add(
         protected_bdd!(not_no_or_yes, dd::bdd_not(no_or_yes.get()));
         s_question.replace(dd::bdd_and(reachable, not_no_or_yes.get()));
     }
+    let precomp_secs = precomp_start.elapsed().as_secs_f64();
 
     let num_curr = csg.state.curr_var_indices.len() as u32;
     info!(
@@ -958,6 +974,7 @@ fn check_csg_unbounded_until_probability_add(
         dd::bdd_count_minterms(s_no.get(), num_curr),
         dd::bdd_count_minterms(s_question.get(), num_curr)
     );
+    info!("Precomputation time: {:.6} seconds", precomp_secs);
 
     protected_add!(
         sol,
@@ -1025,93 +1042,671 @@ fn check_csg_unbounded_release_probability_add(
     Ok(dd::add_mask(diff.get(), csg.get_reachable_bdd()))
 }
 
-/// Computes the probability ADD over current states for one CSG property using `config`.
+/// Computes the expected instantaneous reward ADD for `<<C>> R{r}opt=? [I=k]`.
+fn check_csg_instantaneous_reward_add(
+    csg: &SymbolicCSG,
+    rew_idx: usize,
+    k: u32,
+    split: &CoalitionSplit,
+    config: CheckConfig,
+) -> Result<AddNode> {
+    info!(
+        "Checking CSG instantaneous reward (struct #{}, k={})",
+        rew_idx + 1,
+        k
+    );
+    protected_add!(res_add, csg.state_rewards(rew_idx));
+    if k == 0 {
+        return Ok(res_add.get());
+    }
+
+    let reachable = csg.get_reachable_bdd();
+    let avail = csg.get_avail();
+
+    // Soundness: `res_add` is 0.0 outside `reachable`, and `val_min_max_hybrid` ignores
+    // all `(s, a)` outside `avail`.
+    protected_add!(t_care, csg.transitions());
+    if config.use_restrict {
+        protected_bdd!(
+            reach_next,
+            dd::bdd_swap_variables(reachable, csg.state.curr_to_next_map())
+        );
+        t_care.replace(dd::add_restrict(t_care.get(), reach_next.get()));
+        t_care.replace(dd::add_restrict(t_care.get(), avail));
+    }
+
+    protected_add!(v_next);
+    protected_add!(z);
+
+    for step in 1..=k {
+        trace!("CSG instantaneous-reward iteration {}/{}", step, k);
+        v_next.replace(dd::add_compose_with_map(
+            res_add.get(),
+            csg.state.curr_to_next_map(),
+        ));
+        z.replace(dd::add_matrix_multiply(
+            t_care.get(),
+            v_next.get(),
+            csg.state.next_var_set(),
+        ));
+        res_add.set(val_min_max_hybrid(
+            csg,
+            z.get(),
+            avail,
+            reachable,
+            split,
+            config,
+        )?);
+    }
+
+    Ok(res_add.get())
+}
+
+/// Computes the expected bounded cumulative reward ADD for `<<C>> R{r}opt=? [C<=k]`.
+fn check_csg_bounded_cumulative_reward_add(
+    csg: &SymbolicCSG,
+    rew_idx: usize,
+    k: u32,
+    split: &CoalitionSplit,
+    config: CheckConfig,
+) -> Result<AddNode> {
+    info!(
+        "Checking CSG bounded cumulative reward (struct #{}, k={})",
+        rew_idx + 1,
+        k
+    );
+    if k == 0 {
+        return Ok(dd::add_zero());
+    }
+
+    let reachable = csg.get_reachable_bdd();
+    let avail = csg.get_avail();
+    let state_rew = csg.state_rewards(rew_idx);
+
+    protected_add!(t_care, csg.transitions());
+    protected_add!(tr_care, csg.trans_rewards(rew_idx));
+    if config.use_restrict {
+        protected_bdd!(
+            reach_next,
+            dd::bdd_swap_variables(reachable, csg.state.curr_to_next_map())
+        );
+        t_care.replace(dd::add_restrict(t_care.get(), reach_next.get()));
+        t_care.replace(dd::add_restrict(t_care.get(), avail));
+        tr_care.replace(dd::add_restrict(tr_care.get(), avail));
+    }
+
+    protected_add!(res_add, dd::add_zero());
+    protected_add!(v_next);
+    protected_add!(mv);
+    protected_add!(z);
+    protected_add!(stepped);
+
+    for step in 1..=k {
+        trace!("CSG bounded-cumulative-reward iteration {}/{}", step, k);
+        v_next.replace(dd::add_compose_with_map(
+            res_add.get(),
+            csg.state.curr_to_next_map(),
+        ));
+        mv.replace(dd::add_matrix_multiply(
+            t_care.get(),
+            v_next.get(),
+            csg.state.next_var_set(),
+        ));
+        z.replace(dd::add_plus(tr_care.get(), mv.get()));
+        stepped.replace(val_min_max_hybrid(
+            csg,
+            z.get(),
+            avail,
+            reachable,
+            split,
+            config,
+        )?);
+        res_add.set(dd::add_plus(state_rew, stepped.get()));
+    }
+
+    Ok(res_add.get())
+}
+
+/// Runs minimax reward value iteration on `s_question`, preserving `+inf` on `inf`
+/// and `0.0` on `target` and unreachable states.
+#[allow(clippy::too_many_arguments)]
+fn solve_csg_reward_vi(
+    csg: &SymbolicCSG,
+    sr_q: AddNode,
+    tr_q: AddNode,
+    inf: BddNode,
+    s_question: BddNode,
+    avail_q: BddNode,
+    init_sol: Option<AddNode>,
+    vi_tol: f64,
+    split: &CoalitionSplit,
+    config: CheckConfig,
+    phase_label: &str,
+) -> Result<AddNode> {
+    protected_add!(pos_inf, dd::add_const(f64::INFINITY));
+    protected_add!(zero, dd::add_zero());
+    protected_add!(inf_add, dd::add_ite(inf, pos_inf.get(), zero.get()));
+
+    if s_question == dd::bdd_zero() {
+        return Ok(inf_add.get());
+    }
+
+    // Soundness of `add_restrict`:
+    // 1. On every iteration, `sol` is 0.0 outside `s_question | inf` (`== reachable & !target`),
+    //    so restricting `T_q` on `swap(s_question | inf, S -> S')` preserves transitions into
+    //    both `s_question` and `inf` while collapsing `target` and unreachable next-states.
+    // 2. `val_min_max_hybrid` discards all `(s, a)` outside `avail_q`, so restricting both
+    //    `T_q` and `tr_q` on `avail_q` is exact.
+    protected_add!(t_q, dd::add_mask(csg.transitions(), s_question));
+    protected_add!(tr_care, tr_q);
+    if config.use_restrict {
+        protected_bdd!(active_next_states, dd::bdd_or(s_question, inf));
+        protected_bdd!(
+            active_next,
+            dd::bdd_swap_variables(active_next_states.get(), csg.state.curr_to_next_map())
+        );
+        t_q.replace(dd::add_restrict(t_q.get(), active_next.get()));
+        t_q.replace(dd::add_restrict(t_q.get(), avail_q));
+        tr_care.replace(dd::add_restrict(tr_care.get(), avail_q));
+    }
+
+    protected_add!(sol, init_sol.unwrap_or_else(|| inf_add.get()));
+    protected_add!(sol_next);
+    protected_add!(mv);
+    protected_add!(z);
+    protected_add!(step);
+    protected_add!(fin);
+    protected_add!(sol_prime);
+
+    let mut iterations = 0usize;
+    loop {
+        iterations += 1;
+        sol_next.replace(dd::add_compose_with_map(
+            sol.get(),
+            csg.state.curr_to_next_map(),
+        ));
+        mv.replace(dd::add_matrix_multiply(
+            t_q.get(),
+            sol_next.get(),
+            csg.state.next_var_set(),
+        ));
+        z.replace(dd::add_plus(tr_care.get(), mv.get()));
+        step.replace(val_min_max_hybrid(
+            csg,
+            z.get(),
+            avail_q,
+            s_question,
+            split,
+            config,
+        )?);
+        fin.replace(dd::add_plus(sr_q, step.get()));
+        sol_prime.replace(dd::add_ite(inf, pos_inf.get(), fin.get()));
+
+        if dd::add_equal_sup_norm(sol.get(), sol_prime.get(), vi_tol) {
+            info!(
+                "CSG reachability-reward {} converged in {} iterations",
+                phase_label, iterations
+            );
+            return Ok(sol_prime.get());
+        }
+
+        sol.set(sol_prime.get());
+    }
+}
+
+/// Verifies post-solve partition, boundary (`0` on `target`, `+inf` on `inf`), and
+/// unrestricted one-step minimax reward Bellman residual invariants on `s_question`.
+#[allow(clippy::too_many_arguments)]
+fn verify_csg_reach_reward_solution(
+    csg: &SymbolicCSG,
+    rew_idx: usize,
+    target: BddNode,
+    inf: BddNode,
+    s_question: BddNode,
+    split: &CoalitionSplit,
+    sol: AddNode,
+    vi_tol: f64,
+    config: CheckConfig,
+) -> Result<()> {
+    let reachable = csg.get_reachable_bdd();
+    let tol = INVARIANT_TOLERANCE_MULTIPLIER * vi_tol;
+
+    // 1. State-partition invariants: target, inf, S_? pairwise disjoint & union == reachable.
+    assert_eq!(
+        dd::bdd_and(target, inf),
+        dd::bdd_zero(),
+        "CSG reachability-reward partition: target and inf must be disjoint"
+    );
+    assert_eq!(
+        dd::bdd_and(target, s_question),
+        dd::bdd_zero(),
+        "CSG reachability-reward partition: target and S_? must be disjoint"
+    );
+    assert_eq!(
+        dd::bdd_and(inf, s_question),
+        dd::bdd_zero(),
+        "CSG reachability-reward partition: inf and S_? must be disjoint"
+    );
+    protected_bdd!(target_or_inf, dd::bdd_or(target, inf));
+    protected_bdd!(union_all, dd::bdd_or(target_or_inf.get(), s_question));
+    assert_eq!(
+        union_all.get(),
+        reachable,
+        "CSG reachability-reward partition: target | inf | S_? must equal reachable"
+    );
+
+    // 2. Boundary invariants: sol == 0 on target and unreachable, sol == +inf on inf.
+    protected_add!(zero, dd::add_zero());
+    protected_add!(sol_target, dd::add_mask(sol, target));
+    assert!(
+        dd::add_equal_sup_norm(sol_target.get(), zero.get(), tol),
+        "CSG reachability-reward solution must be 0.0 on target (tol={tol})"
+    );
+    protected_bdd!(not_reachable, dd::bdd_not(reachable));
+    protected_add!(sol_unreach, dd::add_mask(sol, not_reachable.get()));
+    assert!(
+        dd::add_equal_sup_norm(sol_unreach.get(), zero.get(), tol),
+        "CSG reachability-reward solution must be 0.0 on unreachable states (tol={tol})"
+    );
+    protected_add!(pos_inf, dd::add_const(f64::INFINITY));
+    protected_add!(expected_inf, dd::add_ite(inf, pos_inf.get(), zero.get()));
+    protected_add!(sol_inf, dd::add_mask(sol, inf));
+    assert!(
+        dd::add_equal_sup_norm(sol_inf.get(), expected_inf.get(), tol),
+        "CSG reachability-reward solution must be +inf on inf states (tol={tol})"
+    );
+
+    // 3. Unrestricted one-step minimax reward Bellman residual on S_?.
+    if s_question != dd::bdd_zero() {
+        protected_bdd!(avail_q, dd::bdd_and(s_question, csg.get_avail()));
+        protected_add!(sr_q, dd::add_mask(csg.state_rewards(rew_idx), s_question));
+        protected_add!(
+            tr_q,
+            dd::add_mask(csg.trans_rewards(rew_idx), avail_q.get())
+        );
+        protected_add!(
+            sol_next,
+            dd::add_compose_with_map(sol, csg.state.curr_to_next_map())
+        );
+        protected_add!(
+            mv,
+            dd::add_matrix_multiply(csg.transitions(), sol_next.get(), csg.state.next_var_set())
+        );
+        protected_add!(z, dd::add_plus(tr_q.get(), mv.get()));
+        protected_add!(
+            step,
+            val_min_max_hybrid(csg, z.get(), avail_q.get(), s_question, split, config)?
+        );
+        protected_add!(backup, dd::add_plus(sr_q.get(), step.get()));
+        protected_add!(sol_q, dd::add_mask(sol, s_question));
+        assert!(
+            dd::add_equal_sup_norm(sol_q.get(), backup.get(), tol),
+            "CSG reachability-reward minimax Bellman residual exceeded tolerance {tol} on S_?"
+        );
+    }
+
+    Ok(())
+}
+
+/// Computes the expected reachability reward ADD for `<<C>> R{r}opt=? [F phi]`
+/// (infinite reward if `phi` is not reached almost surely).
+fn check_csg_reach_reward_add(
+    csg: &mut SymbolicCSG,
+    rew_idx: usize,
+    phi: &Expr,
+    split: &CoalitionSplit,
+    config: CheckConfig,
+) -> Result<AddNode> {
+    info!(
+        "Checking CSG expected reachability reward (struct #{})",
+        rew_idx + 1
+    );
+
+    // Enforce PRISM-games' non-negative finite reward precondition for `[F phi]`.
+    let state_rew = csg.state_rewards(rew_idx);
+    let trans_rew = csg.trans_rewards(rew_idx);
+    let full_sr_stats = dd::add_leaf_stats(state_rew);
+    let full_tr_stats = dd::add_leaf_stats(trans_rew);
+    if full_sr_stats.has_non_finite || full_tr_stats.has_non_finite {
+        bail!("CSG reachability reward [F phi] requires finite rewards on reachable states");
+    }
+    if full_sr_stats.min < -dd::epsilon() || full_tr_stats.min < -dd::epsilon() {
+        bail!(
+            "CSG reachability reward [F phi] requires non-negative rewards (found state min={}, transition min={})",
+            full_sr_stats.min,
+            full_tr_stats.min
+        );
+    }
+
+    protected_bdd!(target, state_formula_to_bdd(&mut csg.state, &csg.info, phi));
+    let reachable = csg.get_reachable_bdd();
+
+    // Swapped-role precomputation:
+    // - For `<<C>> Rmax=? [F phi]`, `split.mini = N\C` tries to force reaching `target` w.p. 1.
+    // - For `<<C>> Rmin=? [F phi]`, `split.mini = C` tries to force reaching `target` w.p. 1.
+    // In both cases, states outside `prob1(mini, maxi, reachable, target)` have value `+inf`.
+    let precomp_start = Instant::now();
+    protected_bdd!(
+        can_reach_as,
+        prob1_csg(
+            csg,
+            reachable,
+            target.get(),
+            split.mini_var_set(),
+            split.maxi_var_set(),
+            config,
+        )
+    );
+    protected_bdd!(not_can_reach, dd::bdd_not(can_reach_as.get()));
+    protected_bdd!(inf, dd::bdd_and(reachable, not_can_reach.get()));
+    protected_bdd!(not_target, dd::bdd_not(target.get()));
+    protected_bdd!(
+        s_question,
+        dd::bdd_and(can_reach_as.get(), not_target.get())
+    );
+    let precomp_secs = precomp_start.elapsed().as_secs_f64();
+
+    let num_curr = csg.state.curr_var_indices.len() as u32;
+    info!(
+        "CSG reachability-reward precomputation: target={}, inf={}, S_?={}",
+        dd::bdd_count_minterms(target.get(), num_curr),
+        dd::bdd_count_minterms(inf.get(), num_curr),
+        dd::bdd_count_minterms(s_question.get(), num_curr)
+    );
+    info!("Precomputation time: {:.6} seconds", precomp_secs);
+
+    protected_add!(pos_inf, dd::add_const(f64::INFINITY));
+    protected_add!(zero, dd::add_zero());
+    protected_add!(inf_add, dd::add_ite(inf.get(), pos_inf.get(), zero.get()));
+
+    if s_question.get() == dd::bdd_zero() {
+        if config.check_invariants {
+            verify_csg_reach_reward_solution(
+                csg,
+                rew_idx,
+                target.get(),
+                inf.get(),
+                s_question.get(),
+                split,
+                inf_add.get(),
+                config.epsilon,
+                config,
+            )?;
+        }
+        return Ok(inf_add.get());
+    }
+
+    protected_bdd!(avail_q, dd::bdd_and(s_question.get(), csg.get_avail()));
+    protected_add!(sr_q, dd::add_mask(state_rew, s_question.get()));
+    protected_add!(tr_q, dd::add_mask(trans_rew, avail_q.get()));
+
+    let sr_stats = dd::add_leaf_stats(sr_q.get());
+    let tr_stats = dd::add_leaf_stats(tr_q.get());
+    let max_rew = sr_stats.max.max(tr_stats.max);
+    let vi_tol = config.epsilon.max(dd::epsilon() * max_rew.max(1.0));
+
+    // If all rewards on S_? are identically 0.0, every S_? state has exact reachability reward 0.0.
+    if max_rew <= 0.0 {
+        if config.check_invariants {
+            verify_csg_reach_reward_solution(
+                csg,
+                rew_idx,
+                target.get(),
+                inf.get(),
+                s_question.get(),
+                split,
+                inf_add.get(),
+                vi_tol,
+                config,
+            )?;
+        }
+        return Ok(inf_add.get());
+    }
+
+    // Skip Phase 1 (R_gamma upper-bound VI) when every available step (s, a) in avail_q
+    // already incurs a strictly positive reward well above `vi_tol`.
+    protected_add!(step_rew_raw, dd::add_plus(sr_q.get(), tr_q.get()));
+    protected_add!(step_rew, dd::add_mask(step_rew_raw.get(), avail_q.get()));
+    protected_bdd!(step_rew_pos, dd::add_strictly_positive(step_rew.get()));
+    protected_bdd!(not_step_pos, dd::bdd_not(step_rew_pos.get()));
+    protected_bdd!(zero_steps, dd::bdd_and(avail_q.get(), not_step_pos.get()));
+    let step_stats = dd::add_leaf_stats(step_rew.get());
+    let needs_phase1 =
+        zero_steps.get() != dd::bdd_zero() || step_stats.min_positive < vi_tol * 100.0;
+
+    protected_add!(phase1_init);
+    let init_sol = if needs_phase1 {
+        let min_pos = sr_stats.min_positive.min(tr_stats.min_positive);
+        // Ensure `gamma` is strictly positive and well above `vi_tol` so Phase 1 cannot
+        // terminate prematurely on zero-reward cycles while remaining a tight upper bound.
+        let gamma = min_pos.min(max_rew * 0.01).max(max_rew * 1e-4);
+        debug!(
+            "CSG reachability-reward Phase 1: computing R_gamma upper bound with gamma={}",
+            gamma
+        );
+        protected_add!(gamma_add, dd::add_const(gamma));
+        protected_add!(
+            s_q_gamma,
+            dd::add_ite(s_question.get(), gamma_add.get(), zero.get())
+        );
+        protected_add!(sr_gamma, dd::add_max(sr_q.get(), s_q_gamma.get()));
+
+        phase1_init.replace(solve_csg_reward_vi(
+            csg,
+            sr_gamma.get(),
+            tr_q.get(),
+            inf.get(),
+            s_question.get(),
+            avail_q.get(),
+            None,
+            vi_tol,
+            split,
+            config,
+            "Phase 1 (R_gamma)",
+        )?);
+        Some(phase1_init.get())
+    } else {
+        debug!("CSG reachability-reward: all steps strictly positive; skipping Phase 1");
+        None
+    };
+
+    protected_add!(
+        sol,
+        solve_csg_reward_vi(
+            csg,
+            sr_q.get(),
+            tr_q.get(),
+            inf.get(),
+            s_question.get(),
+            avail_q.get(),
+            init_sol,
+            vi_tol,
+            split,
+            config,
+            "Phase 2",
+        )?
+    );
+
+    if config.check_invariants {
+        verify_csg_reach_reward_solution(
+            csg,
+            rew_idx,
+            target.get(),
+            inf.get(),
+            s_question.get(),
+            split,
+            sol.get(),
+            vi_tol,
+            config,
+        )?;
+    }
+
+    Ok(sol.get())
+}
+
+/// Computes the probability or expected-reward ADD over current states for one CSG property.
 ///
-/// Returns `Ok(None)` for unsupported property kinds (reward or nonzero-sum queries).
+/// Returns `Ok(None)` for unsupported property kinds (unbounded cumulative `[C]` or nonzero-sum).
 /// Callers must root the returned `AddNode` across subsequent Sylvan calls (e.g., `protected_add!`).
 pub fn evaluate_csg_property_add_with_config(
     csg: &mut SymbolicCSG,
     property: &CSGProperty,
     config: CheckConfig,
 ) -> Result<Option<AddNode>> {
-    let (coalition, dir, path) = match property {
-        CSGProperty::MaxProbQuery { coalition, path } => (coalition, OptDir::Max, path),
-        CSGProperty::MinProbQuery { coalition, path } => (coalition, OptDir::Min, path),
-        CSGProperty::RewardQuery(_) | CSGProperty::NonZeroSumQuery(_) => return Ok(None),
-    };
+    match property {
+        CSGProperty::MaxProbQuery { coalition, path }
+        | CSGProperty::MinProbQuery { coalition, path } => {
+            let dir = if matches!(property, CSGProperty::MaxProbQuery { .. }) {
+                OptDir::Max
+            } else {
+                OptDir::Min
+            };
+            let players = match coalition {
+                Coalition::Resolved(players) => players.as_slice(),
+                _ => bail!("CSG coalition must be resolved by analyse_csg before model checking"),
+            };
+            let split = CoalitionSplit::new(csg, players, dir);
 
-    let players = match coalition {
-        Coalition::Resolved(players) => players.as_slice(),
-        _ => bail!("CSG coalition must be resolved by analyse_csg before model checking"),
-    };
+            match path {
+                PathFormula::Next(phi) => {
+                    info!("Checking CSG {} next property: {}", dir.label(), property);
+                    Ok(Some(check_csg_next_probability_add(
+                        csg, phi, &split, config,
+                    )?))
+                }
+                PathFormula::Until {
+                    lhs,
+                    rhs,
+                    bound: Some(k_expr),
+                } => {
+                    let k = parse_non_negative_bound(k_expr, "Bounded-until")?;
+                    info!(
+                        "Checking CSG {} bounded-until property: {}",
+                        dir.label(),
+                        property
+                    );
+                    Ok(Some(check_csg_bounded_until_probability_add(
+                        csg, lhs, rhs, k, &split, config,
+                    )?))
+                }
+                PathFormula::Until {
+                    lhs,
+                    rhs,
+                    bound: None,
+                } => {
+                    info!(
+                        "Checking CSG {} unbounded-until property: {}",
+                        dir.label(),
+                        property
+                    );
+                    Ok(Some(check_csg_unbounded_until_probability_add(
+                        csg, lhs, rhs, &split, config,
+                    )?))
+                }
+                PathFormula::Release {
+                    lhs,
+                    rhs,
+                    bound: Some(k_expr),
+                } => {
+                    let k = parse_non_negative_bound(k_expr, "Bounded-release")?;
+                    info!(
+                        "Checking CSG {} bounded-release property: {}",
+                        dir.label(),
+                        property
+                    );
+                    Ok(Some(check_csg_bounded_release_probability_add(
+                        csg, lhs, rhs, k, &split, config,
+                    )?))
+                }
+                PathFormula::Release {
+                    lhs,
+                    rhs,
+                    bound: None,
+                } => {
+                    info!(
+                        "Checking CSG {} unbounded-release property: {}",
+                        dir.label(),
+                        property
+                    );
+                    Ok(Some(check_csg_unbounded_release_probability_add(
+                        csg, lhs, rhs, &split, config,
+                    )?))
+                }
+            }
+        }
+        CSGProperty::MaxRewardQuery {
+            coalition,
+            reward_struct,
+            formula,
+        }
+        | CSGProperty::MinRewardQuery {
+            coalition,
+            reward_struct,
+            formula,
+        } => {
+            let dir = if matches!(property, CSGProperty::MaxRewardQuery { .. }) {
+                OptDir::Max
+            } else {
+                OptDir::Min
+            };
+            let players = match coalition {
+                Coalition::Resolved(players) => players.as_slice(),
+                _ => bail!("CSG coalition must be resolved by analyse_csg before model checking"),
+            };
+            let rew_idx = match reward_struct {
+                RewardStructRef::Resolved(idx) => *idx,
+                _ => {
+                    bail!(
+                        "CSG reward structure must be resolved by analyse_csg before model checking"
+                    )
+                }
+            };
+            if rew_idx >= csg.num_reward_structs() {
+                bail!(
+                    "CSG reward structure index {} out of bounds (model has {} structures)",
+                    rew_idx,
+                    csg.num_reward_structs()
+                );
+            }
+            let split = CoalitionSplit::new(csg, players, dir);
 
-    let split = CoalitionSplit::new(csg, players, dir);
-
-    match path {
-        PathFormula::Next(phi) => {
-            info!("Checking CSG {} next property: {}", dir.label(), property);
-            Ok(Some(check_csg_next_probability_add(
-                csg, phi, &split, config,
-            )?))
+            match formula {
+                RewardFormula::Instantaneous(k_expr) => {
+                    let k = parse_non_negative_bound(k_expr, "Instantaneous reward")?;
+                    info!(
+                        "Checking CSG {} instantaneous reward property: {}",
+                        dir.rew_label(),
+                        property
+                    );
+                    Ok(Some(check_csg_instantaneous_reward_add(
+                        csg, rew_idx, k, &split, config,
+                    )?))
+                }
+                RewardFormula::BoundedCumulative(k_expr) => {
+                    let k = parse_non_negative_bound(k_expr, "Bounded cumulative reward")?;
+                    info!(
+                        "Checking CSG {} bounded cumulative reward property: {}",
+                        dir.rew_label(),
+                        property
+                    );
+                    Ok(Some(check_csg_bounded_cumulative_reward_add(
+                        csg, rew_idx, k, &split, config,
+                    )?))
+                }
+                RewardFormula::Reachability(phi) => {
+                    info!(
+                        "Checking CSG {} reachability reward property: {}",
+                        dir.rew_label(),
+                        property
+                    );
+                    Ok(Some(check_csg_reach_reward_add(
+                        csg, rew_idx, phi, &split, config,
+                    )?))
+                }
+                RewardFormula::TotalCumulative => Ok(None),
+            }
         }
-        PathFormula::Until {
-            lhs,
-            rhs,
-            bound: Some(k_expr),
-        } => {
-            let k = parse_non_negative_bound(k_expr, "Bounded-until")?;
-            info!(
-                "Checking CSG {} bounded-until property: {}",
-                dir.label(),
-                property
-            );
-            Ok(Some(check_csg_bounded_until_probability_add(
-                csg, lhs, rhs, k, &split, config,
-            )?))
-        }
-        PathFormula::Until {
-            lhs,
-            rhs,
-            bound: None,
-        } => {
-            info!(
-                "Checking CSG {} unbounded-until property: {}",
-                dir.label(),
-                property
-            );
-            Ok(Some(check_csg_unbounded_until_probability_add(
-                csg, lhs, rhs, &split, config,
-            )?))
-        }
-        PathFormula::Release {
-            lhs,
-            rhs,
-            bound: Some(k_expr),
-        } => {
-            let k = parse_non_negative_bound(k_expr, "Bounded-release")?;
-            info!(
-                "Checking CSG {} bounded-release property: {}",
-                dir.label(),
-                property
-            );
-            Ok(Some(check_csg_bounded_release_probability_add(
-                csg, lhs, rhs, k, &split, config,
-            )?))
-        }
-        PathFormula::Release {
-            lhs,
-            rhs,
-            bound: None,
-        } => {
-            info!(
-                "Checking CSG {} unbounded-release property: {}",
-                dir.label(),
-                property
-            );
-            Ok(Some(check_csg_unbounded_release_probability_add(
-                csg, lhs, rhs, &split, config,
-            )?))
-        }
+        CSGProperty::NonZeroSumQuery(_) => Ok(None),
     }
 }
 
@@ -1123,20 +1718,37 @@ pub fn evaluate_csg_property_at_initial_state_with_config(
 ) -> Result<PropertyEvaluation> {
     let init = csg.get_init_bdd();
     match evaluate_csg_property_add_with_config(csg, property, config)? {
-        Some(probability_add_raw) => {
-            protected_add!(probability_add, probability_add_raw);
-            let value = evaluate_add_in_initial_state(&csg.state, init, probability_add.get());
+        Some(value_add_raw) => {
+            protected_add!(value_add, value_add_raw);
+            let value = evaluate_add_in_initial_state(&csg.state, init, value_add.get());
             debug!("Computed {} at initial state: {}", property, value);
-            Ok(PropertyEvaluation::Probability(value))
+            match property {
+                CSGProperty::MaxProbQuery { .. } | CSGProperty::MinProbQuery { .. } => {
+                    Ok(PropertyEvaluation::Probability(value))
+                }
+                CSGProperty::MaxRewardQuery { .. } | CSGProperty::MinRewardQuery { .. } => {
+                    Ok(PropertyEvaluation::Reward(value))
+                }
+                CSGProperty::NonZeroSumQuery(_) => {
+                    unreachable!("nonzero-sum query never yields Some(ADD)")
+                }
+            }
         }
         None => match property {
-            CSGProperty::RewardQuery(_) => Ok(PropertyEvaluation::Unsupported(
-                "CSG reward properties are not supported yet",
+            CSGProperty::MaxRewardQuery {
+                formula: RewardFormula::TotalCumulative,
+                ..
+            }
+            | CSGProperty::MinRewardQuery {
+                formula: RewardFormula::TotalCumulative,
+                ..
+            } => Ok(PropertyEvaluation::Unsupported(
+                "CSG unbounded cumulative reward [C] properties are not supported yet",
             )),
             CSGProperty::NonZeroSumQuery(_) => Ok(PropertyEvaluation::Unsupported(
                 "CSG nonzero-sum equilibrium properties are not supported yet",
             )),
-            _ => unreachable!("probabilistic CSG query always yields Some(ADD)"),
+            _ => unreachable!("supported CSG query always yields Some(ADD)"),
         },
     }
 }
@@ -1290,11 +1902,13 @@ mod tests {
             use_restrict: true,
             check_invariants: true,
             parallel_lp: true,
+            ..CheckConfig::default()
         };
         let off = CheckConfig {
             use_restrict: false,
             check_invariants: true,
             parallel_lp: false,
+            ..CheckConfig::default()
         };
 
         let properties = csg.ast.properties.clone();

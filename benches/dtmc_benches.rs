@@ -52,7 +52,7 @@ fn parse_analyze_construct_and_check(
     match evaluate_property_at_initial_state(&mut dtmc, &property)
         .expect("Property checking failed")
     {
-        PropertyEvaluation::Probability(value) => value,
+        PropertyEvaluation::Probability(value) | PropertyEvaluation::Reward(value) => value,
         PropertyEvaluation::Unsupported(reason) => {
             panic!("Unsupported property benchmarked: {reason}")
         }

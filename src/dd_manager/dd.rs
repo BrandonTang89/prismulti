@@ -110,6 +110,24 @@ extern "C" fn mtbdd_floor_uop(_w: *mut WorkerP, _t: *mut Task, a: MTBDD, _param:
     }
 }
 
+extern "C" fn mtbdd_mod_op(_w: *mut WorkerP, _t: *mut Task, a: *mut MTBDD, b: *mut MTBDD) -> MTBDD {
+    unsafe {
+        let lhs = *a;
+        let rhs = *b;
+        if Sylvan_mtbdd_isleaf(lhs) != 0 && Sylvan_mtbdd_isleaf(rhs) != 0 {
+            let lv = leaf_to_f64(lhs);
+            let rv = leaf_to_f64(rhs);
+            let rhs_i = rv.trunc() as i64;
+            if rhs_i == 0 {
+                return Sylvan_mtbdd_double(0.0);
+            }
+            let lhs_i = lv.trunc() as i64;
+            return Sylvan_mtbdd_double(lhs_i.rem_euclid(rhs_i) as f64);
+        }
+        SYLVAN_INVALID
+    }
+}
+
 struct SubstituteCtx {
     sentinel: MTBDD,
     first_act_var: BDDVAR,
@@ -628,6 +646,62 @@ pub fn add_floor(a: AddNode) -> AddNode {
     ))
 }
 
+/// Pointwise Euclidean integer modulo `mod(a, b)` of two ADDs (`mod(a, 0) == 0.0`).
+pub fn add_mod(a: AddNode, b: AddNode) -> AddNode {
+    let op: MTBDD_APPLY_OP = mtbdd_mod_op;
+    AddNode(must_node(
+        unsafe { Sylvan_mtbdd_apply(a.0, b.0, op) },
+        "Sylvan_mtbdd_apply(mod)",
+    ))
+}
+
+/// Summary statistics collected in a single read-only DAG traversal of an ADD's leaves.
+#[derive(Clone, Copy, Debug)]
+pub struct AddLeafStats {
+    /// Minimum finite leaf value (or `f64::INFINITY` if no finite leaves exist).
+    pub min: f64,
+    /// Maximum finite leaf value (or `f64::NEG_INFINITY` if no finite leaves exist).
+    pub max: f64,
+    /// Minimum strictly positive (`> 0.0`) finite leaf value (or `f64::INFINITY` if none exist).
+    pub min_positive: f64,
+    /// `true` if any leaf in the ADD is `NaN`, `+inf`, or `-inf`.
+    pub has_non_finite: bool,
+}
+
+/// Computes min, max, minimum strictly positive value, and finiteness across all leaves of `root`.
+///
+/// Performs only read-only node lookups (no Sylvan allocations or GC).
+pub fn add_leaf_stats(root: AddNode) -> AddLeafStats {
+    let mut stats = AddLeafStats {
+        min: f64::INFINITY,
+        max: f64::NEG_INFINITY,
+        min_positive: f64::INFINITY,
+        has_non_finite: false,
+    };
+
+    foreach_node(root.0, |node| {
+        if !is_constant(node) {
+            return;
+        }
+        let val = leaf_to_f64(node);
+        if !val.is_finite() {
+            stats.has_non_finite = true;
+            return;
+        }
+        if val < stats.min {
+            stats.min = val;
+        }
+        if val > stats.max {
+            stats.max = val;
+        }
+        if val > 0.0 && val < stats.min_positive {
+            stats.min_positive = val;
+        }
+    });
+
+    stats
+}
+
 /// Executes `f(i)` for `i in 0..len` in parallel on Lace's work-stealing worker pool.
 ///
 /// `f` must not call Sylvan allocating operations (read-only DD lookups and pure
@@ -892,6 +966,14 @@ pub fn add_to_bdd(a: AddNode) -> BddNode {
     BddNode(must_node(
         unsafe { Sylvan_mtbdd_strict_threshold_double(a.0, EPS) },
         "Sylvan_mtbdd_strict_threshold_double",
+    ))
+}
+
+/// Converts an ADD into a 0-1 BDD using strict threshold `0.0` (`a > 0.0`).
+pub fn add_strictly_positive(a: AddNode) -> BddNode {
+    BddNode(must_node(
+        unsafe { Sylvan_mtbdd_strict_threshold_double(a.0, 0.0) },
+        "Sylvan_mtbdd_strict_threshold_double(> 0.0)",
     ))
 }
 
@@ -1161,31 +1243,136 @@ pub fn encode_zero_bdd(mgr: &DDManager, vars: &[BDDVAR]) -> BddNode {
     encode_index_bdd(mgr, vars, 0)
 }
 
+/// Builds the BDD encoding unsigned `vars <= bound` (little-endian: `vars[0]` is LSB).
+///
+/// Runs in `O(n)` BDD operations without materializing an `O(2^n)`-leaf ADD.
+pub fn encode_le_bdd(mgr: &DDManager, vars: &[BDDVAR], bound: i64) -> BddNode {
+    if bound < 0 {
+        return bdd_zero();
+    }
+    let n = vars.len();
+    if n == 0 {
+        return bdd_one();
+    }
+    if n < 63 && bound >= (1i64 << n) - 1 {
+        return bdd_one();
+    }
+
+    let c = bound as u64;
+    protected_bdd!(le, bdd_one());
+    protected_bdd!(v);
+    protected_bdd!(not_v);
+
+    for (bit, &var_idx) in vars.iter().enumerate() {
+        v.replace(bdd_var(mgr, var_idx));
+        not_v.replace(bdd_not(v.get()));
+        if ((c >> bit) & 1) != 0 {
+            // c_bit == 1: v == 0 guarantees `< c`; v == 1 defers to lower bits.
+            le.set(bdd_or(not_v.get(), le.get()));
+        } else {
+            // c_bit == 0: v == 1 guarantees `> c`; v == 0 defers to lower bits.
+            le.set(bdd_and(not_v.get(), le.get()));
+        }
+    }
+
+    le.get()
+}
+
+/// Builds the BDD encoding unsigned `next == curr + delta` without wraparound
+/// (`0 <= curr + delta < 2^n`), where `curr_vars` and `next_vars` are little-endian
+/// (`vars[0]` is LSB).
+///
+/// Runs in `O(n)` BDD operations (~45 nodes for a 16-bit counter) instead of
+/// materializing `O(2^n)`-leaf ADDs.
+pub fn encode_add_const_bdd(
+    mgr: &DDManager,
+    curr_vars: &[BDDVAR],
+    next_vars: &[BDDVAR],
+    delta: i64,
+) -> BddNode {
+    assert_eq!(
+        curr_vars.len(),
+        next_vars.len(),
+        "curr and next bit-vectors must have equal width"
+    );
+    if delta < 0 {
+        // `next == curr - |delta|` is equivalent to `curr == next + |delta|`.
+        let Some(pos) = delta.checked_neg() else {
+            return bdd_zero();
+        };
+        return encode_add_const_bdd(mgr, next_vars, curr_vars, pos);
+    }
+
+    let n = curr_vars.len();
+    let d = delta as u64;
+    if n == 0 {
+        return if d == 0 { bdd_one() } else { bdd_zero() };
+    }
+    if n < 64 && d >= (1u64 << n) {
+        return bdd_zero();
+    }
+
+    // Build MSB -> LSB so higher-level variables are combined above lower-level suffixes.
+    // `eq_c0`: bits `[bit..n]` match with carry-in 0 and carry-out 0 (no overflow).
+    // `eq_c1`: bits `[bit..n]` match with carry-in 1 and carry-out 0 (no overflow).
+    protected_bdd!(eq_c0, bdd_one());
+    protected_bdd!(eq_c1, bdd_zero());
+    protected_bdd!(ci);
+    protected_bdd!(ni);
+    protected_bdd!(not_ci);
+    protected_bdd!(not_ni);
+    protected_bdd!(same);
+    protected_bdd!(c0_n1);
+    protected_bdd!(c1_n0);
+    protected_bdd!(branch0);
+    protected_bdd!(branch1);
+    protected_bdd!(mixed);
+    protected_bdd!(next_c0);
+    protected_bdd!(next_c1);
+
+    for bit in (0..n).rev() {
+        ci.replace(bdd_var(mgr, curr_vars[bit]));
+        ni.replace(bdd_var(mgr, next_vars[bit]));
+        not_ci.replace(bdd_not(ci.get()));
+        not_ni.replace(bdd_not(ni.get()));
+        same.replace(bdd_equals(ci.get(), ni.get()));
+        c0_n1.replace(bdd_and(not_ci.get(), ni.get()));
+        c1_n0.replace(bdd_and(ci.get(), not_ni.get()));
+
+        // `(!ci & ni & eq_c0) | (ci & !ni & eq_c1)` appears in both d_bit == 0 (cin=1)
+        // and d_bit == 1 (cin=0).
+        branch0.replace(bdd_and(c0_n1.get(), eq_c0.get()));
+        branch1.replace(bdd_and(c1_n0.get(), eq_c1.get()));
+        mixed.replace(bdd_or(branch0.get(), branch1.get()));
+
+        if ((d >> bit) & 1) == 0 {
+            next_c0.replace(bdd_and(same.get(), eq_c0.get()));
+            next_c1.replace(mixed.get());
+        } else {
+            next_c0.replace(mixed.get());
+            next_c1.replace(bdd_and(same.get(), eq_c1.get()));
+        }
+        eq_c0.replace(next_c0.get());
+        eq_c1.replace(next_c1.get());
+    }
+
+    eq_c0.get()
+}
+
 /// Builds an ADD that decodes a bit-vector assignment into its integer value.
 ///
 /// Bit order is little-endian with respect to `indices` (`indices[0]` is LSB).
 pub fn get_encoding(mgr: &mut DDManager, indices: &[BDDVAR]) -> AddNode {
     protected_add!(result, add_const(0.0));
-    protected_bdd!(bdd_one_node, bdd_one());
+    protected_add!(var_add);
+    protected_add!(weight);
+    protected_add!(weighted);
 
-    for bm in 0..(1i32 << indices.len()) {
-        protected_bdd!(term, bdd_one_node.get());
-        for (i, &var) in indices.iter().enumerate() {
-            protected_bdd!(
-                literal,
-                if (bm & (1 << i)) != 0 {
-                    bdd_var(mgr, var)
-                } else {
-                    protected_bdd!(var_node, bdd_var(mgr, var));
-                    bdd_not(var_node.get())
-                }
-            );
-            term.set(bdd_and(term.get(), literal.get()));
-        }
-        protected_add!(term_as_add, bdd_to_add(term.get()));
-        protected_add!(value, add_const(bm as f64));
-        protected_add!(weighted_term, add_times(term_as_add.get(), value.get()));
-        result.set(add_plus(result.get(), weighted_term.get()));
+    for (i, &var) in indices.iter().enumerate() {
+        var_add.replace(add_var(mgr, var));
+        weight.replace(add_const((1u64 << i) as f64));
+        weighted.replace(add_times(var_add.get(), weight.get()));
+        result.set(add_plus(result.get(), weighted.get()));
     }
 
     result.get()

@@ -589,9 +589,10 @@ fn verify_unbounded_until_solution(
     s_question: BddNode,
     dir: OptDir,
     sol: AddNode,
+    config: CheckConfig,
 ) {
     let reachable = mdp.get_reachable_bdd();
-    let tol = INVARIANT_TOLERANCE_MULTIPLIER * dd::epsilon();
+    let tol = INVARIANT_TOLERANCE_MULTIPLIER * config.epsilon;
 
     // 1. Partition invariants: S_no, S_yes, S_? are pairwise disjoint and cover Reachable.
     protected_bdd!(no_and_yes, dd::bdd_and(s_no, s_yes));
@@ -719,7 +720,7 @@ fn solve_value_iteration(
         ));
         sol_prime.replace(dd::add_plus(step.get(), s_yes_add.get()));
 
-        if dd::add_equal_sup_norm(sol.get(), sol_prime.get(), dd::epsilon()) {
+        if dd::add_equal_sup_norm(sol.get(), sol_prime.get(), config.epsilon) {
             info!(
                 "MDP {} value iteration converged in {} iterations",
                 dir.label(),
@@ -794,6 +795,7 @@ fn check_unbounded_until_probability_add(
             s_question.get(),
             dir,
             sol.get(),
+            config,
         );
     }
     sol.get()
@@ -966,11 +968,13 @@ mod tests {
             use_restrict: true,
             check_invariants: true,
             parallel_lp: true,
+            ..CheckConfig::default()
         };
         let off = CheckConfig {
             use_restrict: false,
             check_invariants: true,
             parallel_lp: true,
+            ..CheckConfig::default()
         };
 
         let properties = mdp.ast.properties.clone();

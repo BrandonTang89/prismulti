@@ -175,7 +175,7 @@ fn solve_jacobi(
 
         sol_prime.replace(dd::add_plus(matmul.get(), b_prime.get()));
 
-        if dd::add_equal_sup_norm(sol.get(), sol_prime.get(), dd::epsilon()) {
+        if dd::add_equal_sup_norm(sol.get(), sol_prime.get(), config.epsilon) {
             info!("Jacobi converged in {} iterations", iterations);
             return sol_prime.get();
         }
@@ -322,9 +322,10 @@ fn verify_unbounded_until_solution(
     s_yes: BddNode,
     s_question: BddNode,
     sol: AddNode,
+    config: CheckConfig,
 ) {
     let reachable = dtmc.get_reachable_bdd();
-    let tol = INVARIANT_TOLERANCE_MULTIPLIER * dd::epsilon();
+    let tol = INVARIANT_TOLERANCE_MULTIPLIER * config.epsilon;
 
     // 1. Partition invariants: S_no, S_yes, S_? are pairwise disjoint and cover Reachable.
     protected_bdd!(no_and_yes, dd::bdd_and(s_no, s_yes));
@@ -424,6 +425,7 @@ fn check_unbounded_until_probability_add(
                 s_yes.get(),
                 s_question.get(),
                 b.get(),
+                config,
             );
         }
         return b.get();
@@ -443,7 +445,14 @@ fn check_unbounded_until_probability_add(
 
     protected_add!(sol, solve_jacobi(dtmc, a.get(), b.get(), b.get(), config));
     if config.check_invariants {
-        verify_unbounded_until_solution(dtmc, s_no.get(), s_yes.get(), s_question.get(), sol.get());
+        verify_unbounded_until_solution(
+            dtmc,
+            s_no.get(),
+            s_yes.get(),
+            s_question.get(),
+            sol.get(),
+            config,
+        );
     }
     sol.get()
 }
@@ -602,11 +611,13 @@ mod tests {
             use_restrict: true,
             check_invariants: true,
             parallel_lp: true,
+            ..CheckConfig::default()
         };
         let off = CheckConfig {
             use_restrict: false,
             check_invariants: true,
             parallel_lp: true,
+            ..CheckConfig::default()
         };
 
         let properties = dtmc.ast.properties.clone();

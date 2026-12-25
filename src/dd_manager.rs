@@ -600,4 +600,137 @@ mod tests {
         assert!((dd::add_eval_value(&mgr, res2.get(), &[0, 0, 0]) - 0.0).abs() < 1e-12);
         assert!((dd::add_eval_value(&mgr, res2.get(), &[1, 0, 0]) - 0.42).abs() < 1e-12);
     }
+
+    #[test]
+    fn add_leaf_stats_mod_and_infinity_mvmult_semantics() {
+        let mut mgr = DDManager::new();
+        let x0 = mgr.new_var();
+        let x1 = mgr.new_var();
+        protected_bdd!(bx0, dd::bdd_var(&mgr, x0));
+        protected_bdd!(bx1, dd::bdd_var(&mgr, x1));
+
+        // 1. add_leaf_stats on finite mixed negative/zero/positive ADD.
+        protected_add!(neg2, dd::add_const(-2.5));
+        protected_add!(zero, dd::add_const(0.0));
+        protected_add!(half, dd::add_const(0.5));
+        protected_add!(ten, dd::add_const(10.0));
+        protected_add!(lo, dd::add_ite(bx1.get(), half.get(), neg2.get()));
+        protected_add!(hi, dd::add_ite(bx1.get(), ten.get(), zero.get()));
+        protected_add!(mixed, dd::add_ite(bx0.get(), hi.get(), lo.get()));
+
+        let stats = dd::add_leaf_stats(mixed.get());
+        assert!(!stats.has_non_finite);
+        assert!((stats.min - (-2.5)).abs() < 1e-12);
+        assert!((stats.max - 10.0).abs() < 1e-12);
+        assert!((stats.min_positive - 0.5).abs() < 1e-12);
+
+        // With +inf leaf, has_non_finite becomes true while finite min/max/min_positive remain tracked.
+        protected_add!(pos_inf, dd::add_const(f64::INFINITY));
+        protected_add!(with_inf, dd::add_ite(bx0.get(), pos_inf.get(), lo.get()));
+        let inf_stats = dd::add_leaf_stats(with_inf.get());
+        assert!(inf_stats.has_non_finite);
+        assert!((inf_stats.min - (-2.5)).abs() < 1e-12);
+        assert!((inf_stats.max - 0.5).abs() < 1e-12);
+
+        // 2. add_equal_sup_norm handles matching and mismatching +inf leaves.
+        assert!(dd::add_equal_sup_norm(
+            with_inf.get(),
+            with_inf.get(),
+            dd::epsilon()
+        ));
+        assert!(!dd::add_equal_sup_norm(
+            with_inf.get(),
+            mixed.get(),
+            dd::epsilon()
+        ));
+
+        // 3. add_matrix_multiply with 0.0 * (+inf) == 0.0 and 0.5 * (+inf) == +inf.
+        crate::protected_var_set!(x1_set, dd::var_set_from_indices(&[x1]));
+        // Transition matrix T(x0, x1): for x0=0, (x1=0 -> 1.0, x1=1 -> 0.0); for x0=1, (x1=0 -> 0.5, x1=1 -> 0.5).
+        protected_add!(one, dd::add_const(1.0));
+        protected_add!(t_x0_0, dd::add_ite(bx1.get(), zero.get(), one.get()));
+        protected_add!(t_x0_1, dd::add_const(0.5));
+        protected_add!(t_mat, dd::add_ite(bx0.get(), t_x0_1.get(), t_x0_0.get()));
+        // Target vector V(x1): x1=0 -> 3.0, x1=1 -> +inf.
+        protected_add!(three, dd::add_const(3.0));
+        protected_add!(v_vec, dd::add_ite(bx1.get(), pos_inf.get(), three.get()));
+        protected_add!(
+            mv,
+            dd::add_matrix_multiply(t_mat.get(), v_vec.get(), x1_set.get())
+        );
+        assert!((dd::add_eval_value(&mgr, mv.get(), &[0, 0]) - 3.0).abs() < 1e-12);
+        assert_eq!(dd::add_eval_value(&mgr, mv.get(), &[1, 0]), f64::INFINITY);
+
+        // 4. add_mod including divisor 0.
+        protected_add!(seven, dd::add_const(7.0));
+        protected_add!(div3, dd::add_ite(bx0.get(), three.get(), zero.get()));
+        protected_add!(modded, dd::add_mod(seven.get(), div3.get()));
+        assert!((dd::add_eval_value(&mgr, modded.get(), &[0, 0]) - 0.0).abs() < 1e-12);
+        assert!((dd::add_eval_value(&mgr, modded.get(), &[1, 0]) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn bitwise_encoding_le_and_add_const_match_exhaustive_semantics() {
+        let mut mgr = DDManager::new();
+        // 4-bit interleaved (curr, next) counter.
+        let mut curr = Vec::new();
+        let mut next = Vec::new();
+        for _ in 0..4 {
+            curr.push(mgr.new_var());
+            next.push(mgr.new_var());
+        }
+
+        // 1. Verify O(n) `get_encoding` decodes all 16 values accurately.
+        protected_add!(enc, dd::get_encoding(&mut mgr, &curr));
+        let mut inputs = vec![0i32; mgr.var_count()];
+        for u in 0usize..16 {
+            for (bit, &v) in curr.iter().enumerate() {
+                inputs[v as usize] = ((u >> bit) & 1) as i32;
+            }
+            assert!((dd::add_eval_value(&mgr, enc.get(), &inputs) - u as f64).abs() < 1e-12);
+        }
+
+        // 2. Verify `encode_le_bdd` across boundary & interior bounds.
+        for bound in [-1i64, 0, 1, 4, 5, 10, 14, 15, 16] {
+            protected_bdd!(le_bdd, dd::encode_le_bdd(&mgr, &curr, bound));
+            protected_add!(le_add, dd::bdd_to_add(le_bdd.get()));
+            for u in 0usize..16 {
+                for (bit, &v) in curr.iter().enumerate() {
+                    inputs[v as usize] = ((u >> bit) & 1) as i32;
+                }
+                let expected = if (u as i64) <= bound { 1.0 } else { 0.0 };
+                assert_eq!(
+                    dd::add_eval_value(&mgr, le_add.get(), &inputs),
+                    expected,
+                    "encode_le_bdd mismatch at u={u}, bound={bound}"
+                );
+            }
+        }
+
+        // 3. Verify `encode_add_const_bdd` exhaustively for positive, zero, and negative deltas.
+        for delta in [-16i64, -5, -1, 0, 1, 3, 15, 16] {
+            protected_bdd!(rel_bdd, dd::encode_add_const_bdd(&mgr, &curr, &next, delta));
+            protected_add!(rel_add, dd::bdd_to_add(rel_bdd.get()));
+            for u in 0usize..16 {
+                for (bit, &v) in curr.iter().enumerate() {
+                    inputs[v as usize] = ((u >> bit) & 1) as i32;
+                }
+                for w in 0usize..16 {
+                    for (bit, &v) in next.iter().enumerate() {
+                        inputs[v as usize] = ((w >> bit) & 1) as i32;
+                    }
+                    let expected = if (w as i64) == (u as i64) + delta {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    assert_eq!(
+                        dd::add_eval_value(&mgr, rel_add.get(), &inputs),
+                        expected,
+                        "encode_add_const_bdd mismatch at u={u}, w={w}, delta={delta}"
+                    );
+                }
+            }
+        }
+    }
 }

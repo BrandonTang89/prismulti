@@ -140,6 +140,64 @@ impl MicroLpMinimaxSolver {
     }
 }
 
+/// Result of exact `+inf` elimination on a matrix game with entries in `R ∪ {+inf}`.
+enum InfReduction {
+    /// All entries are finite; solve the original game directly with zero extra allocation.
+    AlreadyFinite,
+    /// Every column contains at least one `+inf` entry -> exact game value is `+inf`.
+    ValuePosInf,
+    /// Reduced purely finite submatrix keeping only columns without `+inf`.
+    ReducedFinite(MatrixGame),
+}
+
+/// Eliminates `+inf` columns from a zero-sum matrix game (and rejects `NaN` / `-inf`).
+///
+/// For any `M` with entries in `R ∪ {+inf}`:
+/// - If every column has at least one `+inf`, the maximizer's uniform strategy guarantees `+inf`.
+/// - Otherwise, any column containing `+inf` is strictly dominated for the minimizer
+///   (assigning `q_j > 0` lets the maximizer play the `+inf` row for payoff `+inf`), so
+///   exact game value equals the value of the submatrix retaining only finite columns.
+fn strip_positive_infinity(game: &MatrixGame) -> Result<InfReduction> {
+    let nrows = game.nrows;
+    let ncols = game.ncols;
+    let mut col_has_inf = vec![false; ncols];
+    let mut any_inf = false;
+
+    for i in 0..nrows {
+        let row = &game.payoffs[i * ncols..(i + 1) * ncols];
+        for (j, &val) in row.iter().enumerate() {
+            if val.is_nan() || val == f64::NEG_INFINITY {
+                bail!("Invalid non-finite matrix game payoff at ({i}, {j}): {val}");
+            }
+            if val == f64::INFINITY {
+                col_has_inf[j] = true;
+                any_inf = true;
+            }
+        }
+    }
+
+    if !any_inf {
+        return Ok(InfReduction::AlreadyFinite);
+    }
+
+    let finite_cols: Vec<usize> = (0..ncols).filter(|&j| !col_has_inf[j]).collect();
+    if finite_cols.is_empty() {
+        return Ok(InfReduction::ValuePosInf);
+    }
+
+    let new_ncols = finite_cols.len();
+    let mut reduced = Vec::with_capacity(nrows * new_ncols);
+    for i in 0..nrows {
+        let row = &game.payoffs[i * ncols..(i + 1) * ncols];
+        for &j in &finite_cols {
+            reduced.push(row[j]);
+        }
+    }
+    Ok(InfReduction::ReducedFinite(MatrixGame::new(
+        nrows, new_ncols, reduced,
+    )))
+}
+
 impl MinimaxSolver for MicroLpMinimaxSolver {
     fn solve(&self, game: &MatrixGame) -> Result<f64> {
         let nrows = game.nrows;
@@ -153,15 +211,15 @@ impl MinimaxSolver for MicroLpMinimaxSolver {
             );
         }
 
-        // 1. Trivial dimensions.
+        // 1. Trivial dimensions (supporting finite values and +inf).
         if nrows == 0 || ncols == 0 {
             return Ok(0.0);
         }
         if nrows == 1 {
             let mut best = f64::INFINITY;
             for &val in &game.payoffs {
-                if !val.is_finite() {
-                    bail!("Non-finite matrix game payoff: {val}");
+                if val.is_nan() || val == f64::NEG_INFINITY {
+                    bail!("Invalid matrix game payoff: {val}");
                 }
                 if val < best {
                     best = val;
@@ -172,14 +230,21 @@ impl MinimaxSolver for MicroLpMinimaxSolver {
         if ncols == 1 {
             let mut best = f64::NEG_INFINITY;
             for &val in &game.payoffs {
-                if !val.is_finite() {
-                    bail!("Non-finite matrix game payoff: {val}");
+                if val.is_nan() || val == f64::NEG_INFINITY {
+                    bail!("Invalid matrix game payoff: {val}");
                 }
                 if val > best {
                     best = val;
                 }
             }
             return Ok(best);
+        }
+
+        // 1b. Exact +infinity column elimination for games with entries in R ∪ {+inf}.
+        match strip_positive_infinity(game)? {
+            InfReduction::AlreadyFinite => {}
+            InfReduction::ValuePosInf => return Ok(f64::INFINITY),
+            InfReduction::ReducedFinite(sub) => return self.solve(&sub),
         }
 
         // 2. Single-pass bounds and pure-strategy saddle point check (O(mn)).
@@ -464,5 +529,108 @@ mod tests {
         // Shifted 2x2 with large offset (tests cancellation-safe shifted formula).
         let shifted_2x2 = MatrixGame::new(2, 2, vec![1e7 + 3.0, 1e7, 1e7 + 1.0, 1e7 + 4.0]);
         assert_close(solver.solve(&shifted_2x2).unwrap(), 1e7 + 2.0, 1e-9);
+    }
+
+    #[test]
+    fn positive_infinity_elimination_and_negative_payoffs() {
+        let solver = MicroLpMinimaxSolver;
+
+        // 1 x n with +inf: minimizer avoids +inf if any finite entry exists.
+        assert_close(
+            solver
+                .solve(&MatrixGame::new(
+                    1,
+                    3,
+                    vec![f64::INFINITY, 4.5, f64::INFINITY],
+                ))
+                .unwrap(),
+            4.5,
+            1e-12,
+        );
+        assert_eq!(
+            solver
+                .solve(&MatrixGame::new(1, 2, vec![f64::INFINITY, f64::INFINITY]))
+                .unwrap(),
+            f64::INFINITY
+        );
+
+        // m x 1 with +inf: maximizer picks +inf immediately.
+        assert_eq!(
+            solver
+                .solve(&MatrixGame::new(2, 1, vec![3.0, f64::INFINITY]))
+                .unwrap(),
+            f64::INFINITY
+        );
+
+        // All-+inf row -> +inf.
+        assert_eq!(
+            solver
+                .solve(&MatrixGame::new(
+                    2,
+                    2,
+                    vec![f64::INFINITY, f64::INFINITY, 1.0, 2.0]
+                ))
+                .unwrap(),
+            f64::INFINITY
+        );
+
+        // Mixed +inf game with NO all-+inf row (uniform row strategy guarantees +inf).
+        assert_eq!(
+            solver
+                .solve(&MatrixGame::new(
+                    2,
+                    2,
+                    vec![f64::INFINITY, 1.0, 1.0, f64::INFINITY]
+                ))
+                .unwrap(),
+            f64::INFINITY
+        );
+
+        // Dominated +inf column pruned, leaving 2x1 finite column [10, 1] -> max = 10.
+        assert_close(
+            solver
+                .solve(&MatrixGame::new(2, 2, vec![f64::INFINITY, 10.0, 0.0, 1.0]))
+                .unwrap(),
+            10.0,
+            1e-12,
+        );
+
+        // Dominated +inf column pruned, leaving 2x2 matching game [[2, 0], [0, 2]] -> value = 1.0.
+        assert_close(
+            solver
+                .solve(&MatrixGame::new(
+                    2,
+                    3,
+                    vec![f64::INFINITY, 2.0, 0.0, 0.0, 0.0, 2.0],
+                ))
+                .unwrap(),
+            1.0,
+            1e-12,
+        );
+
+        // Signed negative reward 2x2 game: [[-3, 1], [2, -4]] -> (12 - 2)/(-3 - 1 - 2 - 4) = 10/-10 = -1.0.
+        assert_close(
+            solver
+                .solve(&MatrixGame::new(2, 2, vec![-3.0, 1.0, 2.0, -4.0]))
+                .unwrap(),
+            -1.0,
+            1e-12,
+        );
+
+        // Reject NaN and -inf cleanly.
+        assert!(
+            solver
+                .solve(&MatrixGame::new(2, 2, vec![f64::NAN, 0.0, 0.0, 1.0]))
+                .is_err()
+        );
+        assert!(
+            solver
+                .solve(&MatrixGame::new(
+                    2,
+                    2,
+                    vec![f64::NEG_INFINITY, 0.0, 0.0, 1.0]
+                ))
+                .is_err()
+        );
     }
 }

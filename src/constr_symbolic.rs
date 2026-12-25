@@ -83,6 +83,149 @@ fn get_variable_encoding(
     dd::add_plus(encoding.get(), offset_add.get())
 }
 
+/// Extracts an exact integer constant from a folded AST literal (or negated literal).
+fn exact_int_lit(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::IntLit(v) => Some(*v as i64),
+        Expr::FloatLit(f)
+            if f.is_finite()
+                && f.fract() == 0.0
+                && *f >= (i32::MIN as f64)
+                && *f <= (i32::MAX as f64) =>
+        {
+            Some(*f as i64)
+        }
+        Expr::UnaryOp {
+            op: UnOp::Neg,
+            operand,
+        } => exact_int_lit(operand).and_then(i64::checked_neg),
+        _ => None,
+    }
+}
+
+/// Fast-path bitwise BDD translation for `var <cmp> const` (or `const <cmp> var`),
+/// avoiding `O(2^n)`-leaf ADD construction on wide integer variables.
+fn try_translate_var_const_cmp(
+    lhs: &Expr,
+    op: &BinOp,
+    rhs: &Expr,
+    state: &SymbolicStateSpace,
+    info: &BasicModelInfo,
+) -> Option<BddNode> {
+    let (var_name, primed, cmp, rhs_val) = match (lhs, rhs) {
+        (Expr::Ident(name), other) => (name.as_str(), false, op.clone(), exact_int_lit(other)?),
+        (Expr::PrimedIdent(name), other) => {
+            (name.as_str(), true, op.clone(), exact_int_lit(other)?)
+        }
+        (other, Expr::Ident(name)) => {
+            let flipped = match op {
+                BinOp::Eq => BinOp::Eq,
+                BinOp::Neq => BinOp::Neq,
+                BinOp::Lt => BinOp::Gt,
+                BinOp::Leq => BinOp::Geq,
+                BinOp::Gt => BinOp::Lt,
+                BinOp::Geq => BinOp::Leq,
+                _ => return None,
+            };
+            (name.as_str(), false, flipped, exact_int_lit(other)?)
+        }
+        (other, Expr::PrimedIdent(name)) => {
+            let flipped = match op {
+                BinOp::Eq => BinOp::Eq,
+                BinOp::Neq => BinOp::Neq,
+                BinOp::Lt => BinOp::Gt,
+                BinOp::Leq => BinOp::Geq,
+                BinOp::Gt => BinOp::Lt,
+                BinOp::Geq => BinOp::Leq,
+                _ => return None,
+            };
+            (name.as_str(), true, flipped, exact_int_lit(other)?)
+        }
+        _ => return None,
+    };
+
+    let &(lo, _) = info.var_bounds.get(var_name)?;
+    let vars = if primed {
+        state.next_name_to_indices.get(var_name)?
+    } else {
+        state.curr_name_to_indices.get(var_name)?
+    };
+    let offset = rhs_val - (lo as i64);
+    let n = vars.len();
+
+    let bdd = match cmp {
+        BinOp::Eq => {
+            if offset < 0 || (n < 63 && offset >= (1i64 << n)) {
+                dd::bdd_zero()
+            } else {
+                dd::encode_index_bdd(&state.mgr, vars, offset as usize)
+            }
+        }
+        BinOp::Neq => {
+            if offset < 0 || (n < 63 && offset >= (1i64 << n)) {
+                dd::bdd_one()
+            } else {
+                protected_bdd!(eq, dd::encode_index_bdd(&state.mgr, vars, offset as usize));
+                dd::bdd_not(eq.get())
+            }
+        }
+        BinOp::Leq => dd::encode_le_bdd(&state.mgr, vars, offset),
+        BinOp::Lt => dd::encode_le_bdd(&state.mgr, vars, offset - 1),
+        BinOp::Gt => {
+            protected_bdd!(le, dd::encode_le_bdd(&state.mgr, vars, offset));
+            dd::bdd_not(le.get())
+        }
+        BinOp::Geq => {
+            protected_bdd!(lt, dd::encode_le_bdd(&state.mgr, vars, offset - 1));
+            dd::bdd_not(lt.get())
+        }
+        _ => return None,
+    };
+    Some(bdd)
+}
+
+/// Fast-path bitwise BDD translation for `(v' = v)`, `(v' = v + c)`, and `(v' = v - c)`.
+fn try_translate_var_shift_eq(
+    lhs: &Expr,
+    op: &BinOp,
+    rhs: &Expr,
+    state: &SymbolicStateSpace,
+) -> Option<BddNode> {
+    if !matches!(op, BinOp::Eq) {
+        return None;
+    }
+    let Expr::PrimedIdent(target) = lhs else {
+        return None;
+    };
+    let delta: i64 = match rhs {
+        Expr::Ident(src) if src == target => 0,
+        Expr::BinOp {
+            lhs: inner_l,
+            op: BinOp::Plus,
+            rhs: inner_r,
+        } => match (inner_l.as_ref(), inner_r.as_ref()) {
+            (Expr::Ident(src), other) if src == target => exact_int_lit(other)?,
+            (other, Expr::Ident(src)) if src == target => exact_int_lit(other)?,
+            _ => return None,
+        },
+        Expr::BinOp {
+            lhs: inner_l,
+            op: BinOp::Minus,
+            rhs: inner_r,
+        } => match (inner_l.as_ref(), inner_r.as_ref()) {
+            (Expr::Ident(src), other) if src == target => exact_int_lit(other)?.checked_neg()?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    let curr_vars = state.curr_name_to_indices.get(target)?;
+    let next_vars = state.next_name_to_indices.get(target)?;
+    Some(dd::encode_add_const_bdd(
+        &state.mgr, curr_vars, next_vars, delta,
+    ))
+}
+
 /// Translate an AST expression to a referenced ADD node using a shared state space.
 pub fn translate_expr_in_state(
     expr: &Expr,
@@ -115,6 +258,19 @@ pub fn translate_expr_in_state(
             }
         }
         Expr::BinOp { lhs, op, rhs } => {
+            if matches!(
+                op,
+                BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Leq | BinOp::Gt | BinOp::Geq
+            ) {
+                if let Some(bdd) = try_translate_var_const_cmp(lhs, op, rhs, state, info) {
+                    protected_bdd!(cmp_bdd, bdd);
+                    return dd::bdd_to_add(cmp_bdd.get());
+                }
+                if let Some(bdd) = try_translate_var_shift_eq(lhs, op, rhs, state) {
+                    protected_bdd!(shift_bdd, bdd);
+                    return dd::bdd_to_add(shift_bdd.get());
+                }
+            }
             protected_add!(left, translate_expr_in_state(lhs, state, info));
             protected_add!(right, translate_expr_in_state(rhs, state, info));
             match op {
@@ -197,6 +353,12 @@ pub fn translate_expr_in_state(
                 assert_eq!(args.len(), 1, "floor requires 1 argument");
                 protected_add!(val, translate_expr_in_state(&args[0], state, info));
                 dd::add_floor(val.get())
+            }
+            BuiltinFunc::Mod => {
+                assert_eq!(args.len(), 2, "mod requires 2 arguments");
+                protected_add!(lhs, translate_expr_in_state(&args[0], state, info));
+                protected_add!(rhs, translate_expr_in_state(&args[1], state, info));
+                dd::add_mod(lhs.get(), rhs.get())
             }
         },
     }
@@ -689,10 +851,7 @@ fn build_var_range_bdds(
     protected_bdd!(all_curr_range, dd::bdd_one());
     let mut next_range_by_var = HashMap::new();
 
-    protected_add!(max_offset);
-    protected_add!(curr_enc);
     protected_bdd!(curr_valid);
-    protected_add!(next_enc);
     protected_bdd!(next_valid);
 
     for (var_name, &(lo, hi)) in &info.var_bounds {
@@ -700,16 +859,14 @@ fn build_var_range_bdds(
         if range_size.is_power_of_two() {
             continue;
         }
-        max_offset.replace(dd::add_const((hi - lo) as f64));
+        let max_offset = (hi - lo) as i64;
 
-        let curr_nodes = state.curr_name_to_indices[var_name].clone();
-        curr_enc.replace(dd::get_encoding(&mut state.mgr, &curr_nodes));
-        curr_valid.replace(dd::add_less_or_equal(curr_enc.get(), max_offset.get()));
+        let curr_nodes = &state.curr_name_to_indices[var_name];
+        curr_valid.replace(dd::encode_le_bdd(&state.mgr, curr_nodes, max_offset));
         all_curr_range.set(dd::bdd_and(all_curr_range.get(), curr_valid.get()));
 
-        let next_nodes = state.next_name_to_indices[var_name].clone();
-        next_enc.replace(dd::get_encoding(&mut state.mgr, &next_nodes));
-        next_valid.replace(dd::add_less_or_equal(next_enc.get(), max_offset.get()));
+        let next_nodes = &state.next_name_to_indices[var_name];
+        next_valid.replace(dd::encode_le_bdd(&state.mgr, next_nodes, max_offset));
         next_range_by_var.insert(var_name.clone(), ProtectedBddSlot::new(next_valid.get()));
     }
 
@@ -975,6 +1132,67 @@ fn translate_csg(csg: &mut SymbolicCSG) {
     }
 
     csg.set_transitions(transitions.get());
+    translate_csg_rewards(csg, all_curr_range.get());
+}
+
+/// Builds per-structure state reward ADDs `R^r_state(s)` and transition reward
+/// ADDs `R^r_trans(s, a)` for a CSG (filtered to `reachable` and `avail` after BFS).
+fn translate_csg_rewards(csg: &mut SymbolicCSG, all_curr_range: BddNode) {
+    let reward_structs = csg.ast.rewards.clone();
+    if reward_structs.is_empty() {
+        return;
+    }
+
+    let mut state_rewards = Vec::with_capacity(reward_structs.len());
+    let mut trans_rewards = Vec::with_capacity(reward_structs.len());
+
+    protected_add!(state_rew);
+    protected_add!(trans_rew);
+    protected_add!(raw_guard_add);
+    protected_bdd!(raw_guard_bdd);
+    protected_bdd!(guard_bdd);
+    protected_add!(raw_val);
+    protected_add!(val_add);
+    protected_bdd!(act_bdd);
+    protected_add!(item_add);
+
+    for rew_struct in &reward_structs {
+        state_rew.replace(dd::add_zero());
+        trans_rew.replace(dd::add_zero());
+
+        for item in &rew_struct.items {
+            raw_guard_add.replace(translate_expr_in_state(
+                &item.guard,
+                &mut csg.state,
+                &csg.info,
+            ));
+            raw_guard_bdd.replace(dd::add_to_bdd(raw_guard_add.get()));
+            guard_bdd.replace(dd::bdd_and(raw_guard_bdd.get(), all_curr_range));
+            if guard_bdd.get() == dd::bdd_zero() {
+                continue;
+            }
+
+            raw_val.replace(translate_expr_in_state(
+                &item.reward,
+                &mut csg.state,
+                &csg.info,
+            ));
+            val_add.replace(dd::add_mask(raw_val.get(), guard_bdd.get()));
+
+            if let Some(actions) = &item.actions {
+                act_bdd.replace(encode_csg_action_list(csg, actions));
+                item_add.replace(dd::add_mask(val_add.get(), act_bdd.get()));
+                trans_rew.set(dd::add_plus(trans_rew.get(), item_add.get()));
+            } else {
+                state_rew.set(dd::add_plus(state_rew.get(), val_add.get()));
+            }
+        }
+
+        state_rewards.push(ProtectedAddSlot::new(state_rew.get()));
+        trans_rewards.push(ProtectedAddSlot::new(trans_rew.get()));
+    }
+
+    csg.set_rewards(state_rewards, trans_rewards);
 }
 
 /// Top-level symbolic CSG construction pipeline.

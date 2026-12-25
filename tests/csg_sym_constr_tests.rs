@@ -88,6 +88,38 @@ fn assert_csg_invariants(csg: &SymbolicCSG, context: &str) {
         dd::add_equal_sup_norm(row_sums.get(), expected_sums.get(), 10.0 * dd::epsilon()),
         "{context}: transition probabilities do not sum to 1.0 on Avail (or 0.0 outside)"
     );
+
+    // 5. Reward masking & finiteness: state rewards masked to `reachable`,
+    //    transition rewards masked to `Avail`, and all leaves finite.
+    assert_eq!(
+        csg.num_reward_structs(),
+        csg.ast.rewards.len(),
+        "{context}: reward structure count mismatch"
+    );
+    for idx in 0..csg.num_reward_structs() {
+        let sr = csg.state_rewards(idx);
+        let tr = csg.trans_rewards(idx);
+        protected_add!(sr_masked, dd::add_mask(sr, reachable));
+        protected_add!(tr_masked, dd::add_mask(tr, avail));
+        assert_eq!(
+            sr,
+            sr_masked.get(),
+            "{context}: state reward #{idx} has non-zero entries outside reachable states"
+        );
+        assert_eq!(
+            tr,
+            tr_masked.get(),
+            "{context}: transition reward #{idx} has non-zero entries outside Avail"
+        );
+        assert!(
+            !dd::add_leaf_stats(sr).has_non_finite,
+            "{context}: state reward #{idx} has non-finite leaf"
+        );
+        assert!(
+            !dd::add_leaf_stats(tr).has_non_finite,
+            "{context}: transition reward #{idx} has non-finite leaf"
+        );
+    }
 }
 
 #[test]
@@ -188,5 +220,69 @@ fn csg_aloha_ids_power_control_and_public_good_construction() {
         );
         assert_csg_invariants(&pgg, "public_good_game2(kmax=2,emax=3)");
         assert!(pgg.reachable_state_count() > 0);
+    }
+}
+
+#[test]
+fn csg_reward_construction_leaf_bounds() {
+    // 1. csg_rock_paper_scissors: utility1 has state reward {0,1} & trans reward {0,1};
+    //    utility2 has state reward {0} & trans reward {0,1}.
+    {
+        let csg = build_csg("tests/csg/csg_rock_paper_scissors.prism", &[]);
+        assert_csg_invariants(&csg, "csg_rock_paper_scissors");
+        assert_eq!(csg.num_reward_structs(), 2);
+        let sr0 = dd::add_leaf_stats(csg.state_rewards(0));
+        let tr0 = dd::add_leaf_stats(csg.trans_rewards(0));
+        assert_eq!((sr0.min, sr0.max), (0.0, 1.0));
+        assert_eq!((tr0.min, tr0.max), (0.0, 1.0));
+        let sr1 = dd::add_leaf_stats(csg.state_rewards(1));
+        let tr1 = dd::add_leaf_stats(csg.trans_rewards(1));
+        assert_eq!((sr1.min, sr1.max), (0.0, 0.0));
+        assert_eq!((tr1.min, tr1.max), (0.0, 1.0));
+    }
+
+    // 2. rps2: signed negative/positive transition rewards in [-1, 1].
+    {
+        let csg = build_csg("tests/csg/rps2.prism", &[]);
+        assert_csg_invariants(&csg, "rps2");
+        let tr0 = dd::add_leaf_stats(csg.trans_rewards(0));
+        assert_eq!((tr0.min, tr0.max), (-1.0, 1.0));
+    }
+
+    // 3. ids_simple: labeled transition rewards in [0, 2], zero state rewards.
+    {
+        let csg = build_csg("tests/csg/ids_simple.prism", &[("rounds", "4"), ("K", "4")]);
+        assert_csg_invariants(&csg, "ids_simple");
+        assert_eq!(csg.num_reward_structs(), 2);
+        let sr0 = dd::add_leaf_stats(csg.state_rewards(0));
+        let tr0 = dd::add_leaf_stats(csg.trans_rewards(0));
+        assert_eq!((sr0.min, sr0.max), (0.0, 0.0));
+        assert_eq!((tr0.min, tr0.max), (0.0, 2.0));
+    }
+
+    // 4. robot_coordination2: unlabeled `[]` transition rewards {0, 1, 10}.
+    {
+        let csg = build_csg(
+            "tests/csg/robot_coordination2.prism",
+            &[("l", "3"), ("q", "0.1")],
+        );
+        assert_csg_invariants(&csg, "robot_coordination2");
+        assert_eq!(csg.num_reward_structs(), 2);
+        let tr0 = dd::add_leaf_stats(csg.trans_rewards(0));
+        assert_eq!((tr0.min, tr0.max), (0.0, 10.0));
+    }
+
+    // 5. aloha_backoff3: state reward `tick : 1` -> {0, 1}, zero trans rewards.
+    {
+        let csg = build_csg(
+            "tests/csg/aloha_backoff3.prism",
+            &[("bcmax", "2"), ("D", "2"), ("q", "0.8")],
+        );
+        assert_csg_invariants(&csg, "aloha_backoff3");
+        assert_eq!(csg.num_reward_structs(), 1);
+        let sr0 = dd::add_leaf_stats(csg.state_rewards(0));
+        let tr0 = dd::add_leaf_stats(csg.trans_rewards(0));
+        assert_eq!((sr0.min, sr0.max), (0.0, 1.0));
+        assert_eq!((tr0.min, tr0.max), (0.0, 0.0));
     }
 }
